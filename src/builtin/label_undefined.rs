@@ -316,6 +316,17 @@ fn skip_words() -> Vec<String> {
         .collect()
 }
 
+/// The words of `LABEL_UNDEFINED_GUARD_SKIP` (for label-reply-guard).
+pub(crate) fn skip_list() -> Vec<String> {
+    skip_words()
+}
+
+/// Whether `word`, of the ID shape, is skipped as naming something else
+/// (for label-reply-guard).
+pub(crate) fn skipped(word: &str) -> bool {
+    SKIP.contains(&word) || SKIP_NUMBERED.is_match(word)
+}
+
 pub fn run(input: &Input) -> Vec<Finding> {
     if input.event() != "Stop" || input.text("stop_hook_active") == "true" {
         return Vec::new();

@@ -1,0 +1,21 @@
+# The new prompt is already in the transcript, after the reply that offered
+# G1 and G2: the previous reply is still found.
+[setup]
+files = { "t.jsonl" = '''
+{"type":"user","message":{"content":"どれにする"}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"- G1: 今のまま\n- G2: 直す(勧め)"}]}}
+{"type":"user","message":{"content":"E1"}}
+''' }
+
+[[case]]
+name = "prompt-written-id-not-in-reply"
+rule = "label-reply-guard"
+expect = "context"
+contains = "G1・G2"
+input = { hook_event_name = "UserPromptSubmit", prompt = "E1", transcript_path = "{root_win}/t.jsonl" }
+
+[[case]]
+name = "prompt-written-id-in-reply"
+rule = "label-reply-guard"
+expect = "quiet"
+input = { hook_event_name = "UserPromptSubmit", prompt = "G2", transcript_path = "{root_win}/t.jsonl" }

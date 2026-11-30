@@ -1,0 +1,58 @@
+# A line as wide as the cut may go on past it; a shorter line ended on its own.
+
+[[case]]
+name = "line-reaches-width"
+rule = "cut-truncation-reminder"
+expect = "context"
+contains = "1 行"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'grep -n deadline notes.md | cut -c1-20' }, tool_response = { stdout = "12:the deadline is t\n30:short\n" } }
+
+[[case]]
+name = "every-line-shorter"
+rule = "cut-truncation-reminder"
+expect = "quiet"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'grep -n deadline notes.md | cut -c1-20' }, tool_response = { stdout = "12:deadline\n30:short\n" } }
+
+[[case]]
+name = "no-from"
+rule = "cut-truncation-reminder"
+expect = "context"
+contains = "10 バイト"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'cat log.txt | cut -c-10' }, tool_response = { stdout = "0123456789\n" } }
+
+[[case]]
+name = "from-not-one"
+rule = "cut-truncation-reminder"
+expect = "quiet"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'cat log.txt | cut -c5-14' }, tool_response = { stdout = "012345678\n" } }
+
+[[case]]
+name = "bytes-flag-with-space"
+rule = "cut-truncation-reminder"
+expect = "context"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'grep x a.txt | cut -b 1-5 | head -3' }, tool_response = { stdout = "abcde\n" } }
+
+[[case]]
+# Multibyte text: the width is in bytes; a character cut in the middle comes back as U+FFFD.
+name = "multibyte-cut-mid-character"
+rule = "cut-truncation-reminder"
+expect = "context"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'grep -n 予定 plan.md | cut -c1-12' }, tool_response = { stdout = "5:予定の�\n" } }
+
+[[case]]
+name = "field-cut-only"
+rule = "cut-truncation-reminder"
+expect = "quiet"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'cut -d, -f1-3 data.csv' }, tool_response = { stdout = "a,b,c\n" } }
+
+[[case]]
+name = "no-cut"
+rule = "cut-truncation-reminder"
+expect = "quiet"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'grep -rn x .' }, tool_response = { stdout = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n" } }
+
+[[case]]
+name = "not-bash"
+rule = "cut-truncation-reminder"
+expect = "quiet"
+input = { hook_event_name = "PreToolUse", tool_input = { command = 'grep x a | cut -c1-3' } }

@@ -1,0 +1,21 @@
+# A prompt longer than LABEL_REPLY_GUARD_MAX characters is usually pasted
+# text, whose IDs are not answers: not read.
+[setup]
+env = { LABEL_REPLY_GUARD_MAX = "10" }
+files = { "t.jsonl" = '''
+{"type":"user","message":{"content":"案を出して"}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"- A1: 残す\n- A2: 消す"}]}}
+''' }
+
+[[case]]
+name = "longer-than-the-limit"
+rule = "label-reply-guard"
+expect = "quiet"
+input = { hook_event_name = "UserPromptSubmit", prompt = "Z9 は貼った文の中の記号", transcript_path = "{root_win}/t.jsonl" }
+
+[[case]]
+name = "within-the-limit"
+rule = "label-reply-guard"
+expect = "context"
+contains = "Z9"
+input = { hook_event_name = "UserPromptSubmit", prompt = "Z9", transcript_path = "{root_win}/t.jsonl" }

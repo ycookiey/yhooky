@@ -1,0 +1,93 @@
+# The previous reply offered A1 and A2; a text before a tool call (naming B9)
+# is not part of the final reply. The new prompt is not in the transcript yet.
+[setup]
+files = { "t.jsonl" = '''
+{"type":"user","message":{"content":"どうするか案を出して"}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"まず B9 の設定を確かめる。"}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}
+{"type":"assistant","message":{"content":[{"type":"text","text":"案は 2 つ。\n- A1: 今のまま残す\n- A2: 消す(勧め)"}]}}
+''' }
+
+[[case]]
+name = "id-from-the-previous-reply"
+rule = "label-reply-guard"
+expect = "quiet"
+input = { hook_event_name = "UserPromptSubmit", prompt = "A2", transcript_path = "{root_win}/t.jsonl" }
+
+[[case]]
+name = "id-not-in-the-previous-reply"
+rule = "label-reply-guard"
+expect = "context"
+contains = "R1"
+input = { hook_event_name = "UserPromptSubmit", prompt = "R1", transcript_path = "{root_win}/t.jsonl" }
+
+[[case]]
+name = "lists-the-ids-of-the-previous-reply"
+rule = "label-reply-guard"
+expect = "context"
+contains = "A1・A2"
+input = { hook_event_name = "UserPromptSubmit", prompt = "A1 / C2", transcript_path = "{root_win}/t.jsonl" }
+
+[[case]]
+name = "second-of-two-ids-after-a-slash"
+rule = "label-reply-guard"
+expect = "context"
+contains = "C2"
+input = { hook_event_name = "UserPromptSubmit", prompt = "A1/C2", transcript_path = "{root_win}/t.jsonl" }
+
+[[case]]
+name = "end-of-a-range"
+rule = "label-reply-guard"
+expect = "context"
+contains = "A3"
+input = { hook_event_name = "UserPromptSubmit", prompt = "A1-A3 全部", transcript_path = "{root_win}/t.jsonl" }
+
+[[case]]
+name = "path-and-name"
+rule = "label-reply-guard"
+expect = "quiet"
+input = { hook_event_name = "UserPromptSubmit", prompt = "docs/Z1 と intro-Z2 を見て", transcript_path = "{root_win}/t.jsonl" }
+
+[[case]]
+name = "id-only-before-a-tool-call"
+rule = "label-reply-guard"
+expect = "context"
+contains = "B9"
+input = { hook_event_name = "UserPromptSubmit", prompt = "B9でいい", transcript_path = "{root_win}/t.jsonl" }
+
+[[case]]
+name = "japanese-right-after-the-id"
+rule = "label-reply-guard"
+expect = "quiet"
+input = { hook_event_name = "UserPromptSubmit", prompt = "A1すすめてよい", transcript_path = "{root_win}/t.jsonl" }
+
+[[case]]
+name = "no-id"
+rule = "label-reply-guard"
+expect = "quiet"
+input = { hook_event_name = "UserPromptSubmit", prompt = "それでいい", transcript_path = "{root_win}/t.jsonl" }
+
+[[case]]
+name = "word-of-other-meaning"
+rule = "label-reply-guard"
+expect = "quiet"
+input = { hook_event_name = "UserPromptSubmit", prompt = "F5 で読み込み直した", transcript_path = "{root_win}/t.jsonl" }
+
+[[case]]
+name = "file-name-and-version"
+rule = "label-reply-guard"
+expect = "quiet"
+input = { hook_event_name = "UserPromptSubmit", prompt = "Z1.md と v2 の Z2-3 を見て", transcript_path = "{root_win}/t.jsonl" }
+
+[[case]]
+name = "no-transcript"
+rule = "label-reply-guard"
+expect = "quiet"
+input = { hook_event_name = "UserPromptSubmit", prompt = "R1" }
+
+[[case]]
+name = "other-event"
+rule = "label-reply-guard"
+expect = "quiet"
+input = { hook_event_name = "Stop", prompt = "R1", transcript_path = "{root_win}/t.jsonl" }

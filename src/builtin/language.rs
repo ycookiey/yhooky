@@ -119,12 +119,12 @@ pub fn turns(entries: impl Iterator<Item = Value>) -> Vec<Vec<String>> {
 
 /// The entries in `lines`. A line that is not JSON (one still being
 /// written) is skipped.
-fn entries(lines: &[String]) -> impl Iterator<Item = Value> + '_ {
+pub(crate) fn entries(lines: &[String]) -> impl Iterator<Item = Value> + '_ {
     lines.iter().filter_map(|l| serde_json::from_str(l).ok())
 }
 
 /// The last `count` lines of the file, read from its end.
-fn tail(path: &Path, count: usize) -> Vec<String> {
+pub(crate) fn tail(path: &Path, count: usize) -> Vec<String> {
     let Ok(mut file) = File::open(path) else {
         return Vec::new();
     };
