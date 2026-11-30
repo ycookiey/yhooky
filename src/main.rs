@@ -20,7 +20,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use yhooky::input::Input;
-use yhooky::output::answer;
+use yhooky::output::{Kind, answer, name_refusals};
 use yhooky::rules::Rules;
 use yhooky::{builtin, findings, log, rule_dirs};
 
@@ -39,7 +39,15 @@ fn hook() {
     for problem in &rules.problems {
         log(problem);
     }
-    let found = findings(&input, &rules);
+    let mut found = findings(&input, &rules);
+    if found.iter().any(|f| f.kind != Kind::Context) {
+        let dir = yhooky::once::state_dir(
+            "YHOOKY_REFUSAL_NOTE_STATE_DIR",
+            "claude-yhooky-refusal-note",
+        );
+        let first = yhooky::once::first_time(&dir, &input.text("session_id"));
+        name_refusals(&mut found, first);
+    }
     // Printed only once every rule has run, so a failure cannot leave half
     // an answer.
     if let Some(out) = answer(&input.event(), &found) {

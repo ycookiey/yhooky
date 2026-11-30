@@ -31,6 +31,26 @@ impl Finding {
     }
 }
 
+/// What to do with a refusal that is wrong, added to one refusal a session.
+const WRONG_REFUSAL: &str = "\n(指摘が外れなら、従ったうえで「hook の誤検知: [名前]」と理由を 1 行で伝え、作業の区切りで直しか削除を提案する)";
+
+/// Ends every refusal (Deny, Block) with the name of its rule in brackets,
+/// so that a refusal that is wrong can be reported by name. With `explain`,
+/// the first refusal also says what to do with a wrong one; the caller asks
+/// for that once a session, as the sentence costs far more than a name.
+/// Notes (Context) are left as they are: they are the most frequent and
+/// stop nothing.
+pub fn name_refusals(findings: &mut [Finding], explain: bool) {
+    let mut explain = explain;
+    for finding in findings.iter_mut().filter(|f| f.kind != Kind::Context) {
+        finding.message.push_str(&format!(" [{}]", finding.rule));
+        if explain {
+            finding.message.push_str(WRONG_REFUSAL);
+            explain = false;
+        }
+    }
+}
+
 fn joined(findings: &[Finding], kind: Kind) -> Option<String> {
     let texts: Vec<&str> = findings
         .iter()
@@ -78,6 +98,26 @@ mod tests {
         assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
         assert_eq!(out["hookSpecificOutput"]["permissionDecisionReason"], "no");
         assert_eq!(out["hookSpecificOutput"]["additionalContext"], "one\n\ntwo");
+    }
+
+    #[test]
+    fn names_refusals_and_explains_once() {
+        let mut found = [
+            Finding::new("a", Kind::Context, "one"),
+            Finding::new("b", Kind::Deny, "no"),
+            Finding::new("c", Kind::Block, "stay"),
+        ];
+        name_refusals(&mut found, true);
+        assert_eq!(found[0].message, "one", "a note is left as it is");
+        assert!(
+            found[1].message.starts_with("no [b]\n"),
+            "{}",
+            found[1].message
+        );
+        assert_eq!(found[2].message, "stay [c]", "explained once only");
+        let mut again = [Finding::new("b", Kind::Deny, "no")];
+        name_refusals(&mut again, false);
+        assert_eq!(again[0].message, "no [b]");
     }
 
     #[test]

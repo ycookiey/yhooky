@@ -104,6 +104,8 @@ Regular expressions are Rust regex. As with `grep -E` in shell hooks, they are m
 
 When several rules match, the call is stopped if any of them stops it, with the reasons joined; notes to add are joined as well.
 
+A reason for stopping a call, or for keeping Claude from stopping, ends with the name of the built-in check, or the `id` of the rule, in brackets (`[rm-junction-guard]`), so a finding that is wrong can be reported by that name. The first such reason of a session also adds one line (in Japanese) that asks Claude, when a finding is wrong, to follow it anyway, say so in one line with the name, and propose fixing or removing the rule at a break in the work. Notes are not named. Which sessions have had the line is kept under `$YHOOKY_REFUSAL_NOTE_STATE_DIR`, else `claude-yhooky-refusal-note` in the system temporary folder.
+
 ### Built-in checks
 
 | Name | Event | What it does |
