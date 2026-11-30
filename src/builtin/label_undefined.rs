@@ -82,6 +82,22 @@ static LEFT_OUT: LazyLock<[Regex; 2]> = LazyLock::new(|| {
         Regex::new(r"https?://[^[:space:]]+").unwrap(),
     ]
 });
+/// A bracketed run of IDs that shows how to write an answer and names no
+/// option: the run trails off (「A1・B1・…」), or the words after the bracket
+/// say it is a way of writing (「A1」のように, 「A1・B1」と書いた).
+static EXAMPLE: LazyLock<[Regex; 2]> = LazyLock::new(|| {
+    const RUN: &str = r"「[[:space:]]*[A-Z]{1,3}[0-9]{1,2}(?:[[:space:]]*[・、,/][[:space:]]*[A-Z]{1,3}[0-9]{1,2})*";
+    [
+        Regex::new(&format!(
+            r"{RUN}[[:space:]]*(?:[・、,/][[:space:]]*)?(?:…|\.\.\.|など)[[:space:]]*」"
+        ))
+        .unwrap(),
+        Regex::new(&format!(
+            r"{RUN}[[:space:]]*」[[:space:]]*(?:のよう|の形|と書[いくけ]|と答え|などと)"
+        ))
+        .unwrap(),
+    ]
+});
 /// What may come before the first word of a list item, heading or table row.
 static LEAD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^[[:space:]]*((?:[-*+]|[0-9]+[.)])[[:space:]]+|#+[[:space:]]*|\|[[:space:]]*)?(?:\[[ xX]\][[:space:]]*)?(\*\*|__|\*|_)?")
@@ -207,6 +223,15 @@ fn defines(line: &str, start: usize, end: usize, until: usize) -> bool {
             return true;
         }
     }
+    // In bold with words after it, as a label inside a line (/ **A3** 両方):
+    // a short name is enough there, as the bold sets the ID off as a label.
+    if line[..start].ends_with("**") && rest.starts_with("**") {
+        let said = SENTENCE_END.split(after).next().unwrap_or("");
+        let said = said.split(['/', '|']).next().unwrap_or("").trim();
+        if said.chars().count() >= 2 && !PARTICLE.is_match(said) && !BARE.is_match(said) {
+            return true;
+        }
+    }
     let tail = &line[end..until.max(end)];
     let tail = SENTENCE_END.split(tail).next().unwrap_or("");
     tail.chars()
@@ -270,7 +295,7 @@ fn scan(lines: Vec<String>, skip: &[String]) -> (Vec<String>, Vec<String>) {
     let mut used: Vec<String> = Vec::new();
     for line in lines {
         let mut line = line;
-        for re in LEFT_OUT.iter() {
+        for re in LEFT_OUT.iter().chain(EXAMPLE.iter()) {
             line = re.replace_all(&line, "").into_owned();
         }
         let found = ids(&line, skip);
@@ -511,6 +536,31 @@ mod tests {
             missing("| 推奨 | A1 で進める |"),
             ["A1"],
             "particle in a cell"
+        );
+    }
+
+    #[test]
+    fn takes_a_bold_id_with_a_short_name_as_a_definition() {
+        assert!(missing("案: **A1** hook を足す / **A3** 両方\nA3 で進める。").is_empty());
+        assert!(missing("| 1 | 見落とし | **A1** 足す / **A2** 文書 / **A3** 両方 |").is_empty());
+        assert_eq!(missing("推奨は **A1**。"), ["A1"], "nothing after it");
+        assert_eq!(missing("まず **A1** で進める。"), ["A1"], "a particle");
+        assert_eq!(missing("これは **A1** 推奨。"), ["A1"], "a bare word");
+    }
+
+    #[test]
+    fn leaves_out_examples_of_how_to_answer() {
+        assert!(missing("「A1・B1・…」のように答えてほしい。").is_empty());
+        assert!(
+            missing("番号で「A1, B2...」と返す。").is_empty(),
+            "trails off"
+        );
+        assert!(missing("例として「A1・B1」と書いた中の記号。").is_empty());
+        assert!(missing("答えは「A1」の形で。").is_empty());
+        assert_eq!(missing("「A1・B1」で進める。"), ["A1", "B1"], "options");
+        assert!(
+            missing("推奨は E1「画像だけ…」。").is_empty(),
+            "a name that trails off still names E1"
         );
     }
 
