@@ -52,6 +52,55 @@ expect = "quiet"
 input = { hook_event_name = "PostToolUse", tool_input = { command = 'grep -rn x .' }, tool_response = { stdout = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n" } }
 
 [[case]]
+name = "cut-at-the-start"
+rule = "cut-truncation-reminder"
+expect = "context"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'cut -c1-4 notes.txt' }, tool_response = { stdout = "abcd\n" } }
+
+[[case]]
+name = "cut-after-and"
+rule = "cut-truncation-reminder"
+expect = "context"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'cd docs && cut -c1-4 notes.txt' }, tool_response = { stdout = "abcd\n" } }
+
+[[case]]
+name = "cut-in-command-substitution"
+rule = "cut-truncation-reminder"
+expect = "context"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'x=$(git log -1 | cut -c1-4); echo $x' }, tool_response = { stdout = "abcd\n" } }
+
+[[case]]
+# A cut written inside an argument (here, test input given to a program) is not run.
+name = "cut-inside-single-quotes"
+rule = "cut-truncation-reminder"
+expect = "quiet"
+input = { hook_event_name = "PostToolUse", tool_input = { command = "printf '%s' 'grep x | cut -c1-4' | some-tool" }, tool_response = { stdout = "abcdefgh\n" } }
+
+[[case]]
+name = "cut-inside-double-quotes"
+rule = "cut-truncation-reminder"
+expect = "quiet"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'echo "use | cut -c1-4 to shorten" | wc -c' }, tool_response = { stdout = "abcdefgh\n" } }
+
+[[case]]
+name = "cut-as-a-word-in-an-argument"
+rule = "cut-truncation-reminder"
+expect = "quiet"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'grep -n cut -c1-4 notes.txt' }, tool_response = { stdout = "abcdefgh\n" } }
+
+[[case]]
+name = "flag-like-text-in-a-file-name"
+rule = "cut-truncation-reminder"
+expect = "quiet"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'cut -f1 my-c1-4.txt' }, tool_response = { stdout = "abcdefgh\n" } }
+
+[[case]]
+name = "cut-at-the-start-of-a-later-line"
+rule = "cut-truncation-reminder"
+expect = "context"
+input = { hook_event_name = "PostToolUse", tool_input = { command = "cd docs\ncut -c1-4 notes.txt" }, tool_response = { stdout = "abcd\n" } }
+
+[[case]]
 name = "not-bash"
 rule = "cut-truncation-reminder"
 expect = "quiet"

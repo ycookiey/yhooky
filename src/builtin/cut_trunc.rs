@@ -8,7 +8,9 @@
 //! may come back as U+FFFD, which is why a line a little longer also counts.
 //! Where `cut -c` counts characters (BSD, macOS), a line of multibyte text
 //! may be noted though it was not cut. Quiet when every line stopped short of
-//! the width.
+//! the width. Only `cut` run as a command counts: at the start of a line or
+//! after `|`, `;`, `&`, `(` or `$(`, outside quotes (all of a quoted text is
+//! taken out, so a `cut` in `"$(...)"` is not counted either).
 
 use std::sync::LazyLock;
 
@@ -20,16 +22,49 @@ use crate::text::lines;
 
 const ID: &str = "cut-truncation-reminder";
 
-/// `cut … -c<from>-<to>` or `-b…`, with or without a space after the flag.
+/// `cut … -c<from>-<to>` or `-b…`, with or without a space after the flag, as a
+/// command: at the start of a line or after `|`, `;`, `&`, `(` or `$(` (so
+/// not a word inside an argument). The flag is a word of its own, not part of
+/// a file name such as `my-c1-20.txt`.
 static CUT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\bcut\b[^|;&\n]*?[[:space:]]-[cb][[:space:]]*([0-9]*)-([0-9]+)").unwrap()
+    Regex::new(
+        r"(?m)(?:^|[|;&(])[[:space:]]*cut[[:space:]](?:[^|;&\n]*?[[:space:]])?-[cb][[:space:]]*([0-9]*)-([0-9]+)",
+    )
+    .unwrap()
 });
+
+/// `command` with what is inside single or double quotes taken out (the
+/// quotes stay), so a `cut` written in an argument, such as test input
+/// given with `printf`, is not taken for a command.
+fn unquoted(command: &str) -> String {
+    let mut out = String::with_capacity(command.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in command.chars() {
+        match quote {
+            Some('"') if escaped => escaped = false,
+            Some('"') if c == '\\' => escaped = true,
+            Some(q) if c == q => {
+                quote = None;
+                out.push(c);
+            }
+            Some(_) => {}
+            None => {
+                if c == '\'' || c == '"' {
+                    quote = Some(c);
+                }
+                out.push(c);
+            }
+        }
+    }
+    out
+}
 
 pub fn run(input: &Input) -> Vec<Finding> {
     if input.event() != "PostToolUse" || input.tool() != "Bash" {
         return Vec::new();
     }
-    let command = input.command();
+    let command = unquoted(&input.command());
     let Some(caps) = CUT.captures_iter(&command).last() else {
         return Vec::new();
     };
