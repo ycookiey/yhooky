@@ -67,10 +67,31 @@ input = { hook_event_name = "PostToolUse", tool_input = { command = 'cd docs && 
 name = "cut-in-command-substitution"
 rule = "cut-truncation-reminder"
 expect = "context"
-input = { hook_event_name = "PostToolUse", tool_input = { command = 'x=$(git log -1 | cut -c1-4); echo $x' }, tool_response = { stdout = "abcd\n" } }
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'echo $(git log -1 | cut -c1-4)' }, tool_response = { stdout = "abcd\n" } }
 
 [[case]]
-# A cut written inside an argument (here, test input given to a program) is not run.
+# After ; the output may come from the other command: not read.
+name = "chained-with-semicolon"
+rule = "cut-truncation-reminder"
+expect = "quiet"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'cut -c1-4 notes.txt; cargo test' }, tool_response = { stdout = "abcd\nrunning 3 tests and more\n" } }
+
+[[case]]
+# After a single & (a command run in the background), likewise: not read.
+name = "after-a-background-command"
+rule = "cut-truncation-reminder"
+expect = "quiet"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'build & cut -c1-4 notes.txt' }, tool_response = { stdout = "abcd\nbuild output line\n" } }
+
+[[case]]
+# A redirection that holds & is not a second command.
+name = "redirection-with-ampersand"
+rule = "cut-truncation-reminder"
+expect = "context"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'grep -rn x . 2>&1 | cut -c1-4' }, tool_response = { stdout = "abcd\n" } }
+
+[[case]]
+# A cut written inside an argument (here, text passed to another program) is not run.
 name = "cut-inside-single-quotes"
 rule = "cut-truncation-reminder"
 expect = "quiet"
@@ -95,9 +116,10 @@ expect = "quiet"
 input = { hook_event_name = "PostToolUse", tool_input = { command = 'cut -f1 my-c1-4.txt' }, tool_response = { stdout = "abcdefgh\n" } }
 
 [[case]]
-name = "cut-at-the-start-of-a-later-line"
+# A command of two lines is two commands: not read.
+name = "two-lines"
 rule = "cut-truncation-reminder"
-expect = "context"
+expect = "quiet"
 input = { hook_event_name = "PostToolUse", tool_input = { command = "cd docs\ncut -c1-4 notes.txt" }, tool_response = { stdout = "abcd\n" } }
 
 [[case]]
