@@ -5,8 +5,14 @@
 //! transcript) and `last_assistant_message`. Code blocks, inline code,
 //! quoted lines, URLs, e-mail addresses and Markdown links are left out
 //! before counting. A text is English when it has at least
-//! LANGUAGE_GUARD_MIN_LATIN Latin letters and more than
-//! LANGUAGE_GUARD_RATIO times as many Latin letters as Japanese characters.
+//! LANGUAGE_GUARD_MIN_LATIN Latin letters and either more than
+//! LANGUAGE_GUARD_RATIO times as many Latin letters as Japanese characters,
+//! or most of its lines English (see `english_lines`: a line with enough
+//! letters counts as English when its Latin letters are more than
+//! LINE_RATIO times its Japanese characters, and at least
+//! ENGLISH_LINE_PERCENT percent of the counted lines and MIN_ENGLISH_LINES
+//! lines must be English). The line count catches English sentences around
+//! Japanese terms and tables.
 //! A rewrite is never blocked again (`stop_hook_active`), so the guard
 //! cannot loop. The short lines between tool calls are not seen.
 //!
@@ -79,7 +85,38 @@ pub fn english_head(text: &str, min_latin: u64, ratio: u64) -> Option<String> {
     }
     let latin = prose.chars().filter(char::is_ascii_alphabetic).count() as u64;
     let ja = prose.chars().filter(|c| is_japanese(*c)).count() as u64;
-    (latin >= min_latin && latin > ja * ratio).then_some(head)
+    (latin >= min_latin && (latin > ja * ratio || english_lines(&prose))).then_some(head)
+}
+
+/// Lines with fewer Latin letters and Japanese characters than this are
+/// left out of the line count.
+const LINE_MIN_LETTERS: u64 = 15;
+/// A counted line is English when it has more than this many times as many
+/// Latin letters as Japanese characters.
+const LINE_RATIO: u64 = 5;
+/// The share of counted lines, in percent, that must be English.
+const ENGLISH_LINE_PERCENT: u64 = 70;
+/// The minimum number of English lines, in addition to the percentage.
+const MIN_ENGLISH_LINES: u64 = 3;
+
+/// Whether most of the prose lines are English. The count over the
+/// whole text misses a reply whose sentences are English but whose tables
+/// and terms are Japanese: Japanese names in a table can keep the Latin
+/// letters under `ratio` times the Japanese characters.
+fn english_lines(prose: &str) -> bool {
+    let (mut counted, mut english) = (0u64, 0u64);
+    for line in prose.split('\n') {
+        let latin = line.chars().filter(char::is_ascii_alphabetic).count() as u64;
+        let ja = line.chars().filter(|c| is_japanese(*c)).count() as u64;
+        if latin + ja < LINE_MIN_LETTERS {
+            continue;
+        }
+        counted += 1;
+        if latin > ja * LINE_RATIO {
+            english += 1;
+        }
+    }
+    english >= MIN_ENGLISH_LINES && english * 100 >= counted * ENGLISH_LINE_PERCENT
 }
 
 /// A user entry starts a turn when it is typed text: not only tool
@@ -264,5 +301,35 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// English sentences around Japanese terms and a Japanese table: the
+    /// whole-text count is under the ratio, but most lines are English.
+    #[test]
+    fn judges_english_lines_with_japanese_terms() {
+        let reply = "I updated the three pages so that they use the new wording.\n\n\
+             | Before | After | Note |\n|---|---|---|\n\
+             | 設定を保存する場所 | 構成ファイルの出力先 | 画面の用語に合わせた |\n\
+             | 読み込みの時間 | 取り込みにかかる時間 | 公式の説明に合わせた |\n\
+             | 一時的な保存 | 作業用の一時フォルダ | 日本語の記事に合わせた |\n\n\
+             - Names: the labels now match the documentation.\n\
+             - Docs: the other pages use the same terms (構成).\n\
+             - The cache is up to date, and the page shows 確認済み.\n\
+             - The build is still running, and nothing is committed yet.\n\
+             - Tell me which option you want and I will write it.";
+        assert!(english_head(reply, 25, 20).is_some());
+        // The line count alone catches it: no whole-text ratio would.
+        assert!(english_head(reply, 25, 1000).is_some());
+    }
+
+    /// A Japanese reply with a few English lines (commands, names) passes.
+    #[test]
+    fn passes_japanese_with_some_english_lines() {
+        let reply = "再生成は終わった。出力は現在の設定と一致した。\n\n\
+             - 全 120 件を 4 並列で処理した。優先度は下げてある。\n\
+             - 想定外だったのは、かかった時間。以前の約 2 倍だった。\n\
+             - Sources: Wikipedia, MDN, crates.io, docs.rs\n\
+             - 案 A (推奨): 行ごとの判定を足す。英語の行が多ければ止める。";
+        assert!(english_head(reply, 25, 20).is_none());
     }
 }
