@@ -780,7 +780,7 @@ fn git_add_own_check_trusts_a_mark_only_while_the_file_is_as_last_edited() {
     assert_eq!(add("old.md", "own2").len(), 1, "a mark without a hash");
     assert!(add("old.md", "own2").is_empty(), "sent again");
 
-    // No mark: stopped once, as before.
+    // No mark: stopped once.
     assert_eq!(add("edited.md", "own3").len(), 1, "no mark");
     assert!(add("edited.md", "own3").is_empty(), "sent again");
 

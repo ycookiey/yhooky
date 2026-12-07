@@ -27,9 +27,7 @@
 //! the mark records a hash of the file as the edit left it. git-add-own-check
 //! trusts the mark only while the file still has that hash: a file changed
 //! after this session's last edit (from the shell, or by another session)
-//! may hold lines that are not this session's (2026-12-07: a mark days old
-//! let `git add` take another session's line, added after the edit, along
-//! with this session's rewrite of the file from a script). An edit that
+//! may hold lines that are not this session's. An edit that
 //! begins on a file changed since the hash was recorded would record those
 //! changes as this session's: the mark notes instead that the file changed,
 //! and keeps that for the rest of the session. The mark of a file whose
@@ -113,7 +111,7 @@ const CHANGED: &str = "changed";
 
 /// Whether the file at `path` is as this session's last Edit, Write or
 /// MultiEdit left it, by the hash its own mark recorded. A mark without a
-/// hash (written before the first edit finished, or by an older yhooky),
+/// hash (written before the first edit finished, or by an earlier version),
 /// or one that holds `CHANGED`, does not match.
 pub(crate) fn as_last_edited(mark: &Path, path: &Path) -> bool {
     let Ok(recorded) = fs::read_to_string(mark) else {
