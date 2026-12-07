@@ -121,7 +121,7 @@ fn english_lines(prose: &str) -> bool {
 
 /// A user entry starts a turn when it is typed text: not only tool
 /// results, not a meta message.
-fn is_user_turn(entry: &Value) -> bool {
+pub(crate) fn is_user_turn(entry: &Value) -> bool {
     if entry["type"] != "user" || entry["isMeta"].as_bool().unwrap_or(false) {
         return false;
     }

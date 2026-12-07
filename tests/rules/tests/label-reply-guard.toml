@@ -1,5 +1,5 @@
 # The previous reply offered A1 and A2; a text before a tool call (naming B9)
-# is not part of the final reply. The new prompt is not in the transcript yet.
+# counts too. The new prompt is not in the transcript yet.
 [setup]
 files = { "t.jsonl" = '''
 {"type":"user","message":{"content":"どうするか案を出して"}}
@@ -52,8 +52,7 @@ input = { hook_event_name = "UserPromptSubmit", prompt = "docs/Z1 と intro-Z2 �
 [[case]]
 name = "id-only-before-a-tool-call"
 rule = "label-reply-guard"
-expect = "context"
-contains = "B9"
+expect = "quiet"
 input = { hook_event_name = "UserPromptSubmit", prompt = "B9でいい", transcript_path = "{root_win}/t.jsonl" }
 
 [[case]]

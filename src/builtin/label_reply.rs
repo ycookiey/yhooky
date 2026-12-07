@@ -1,14 +1,17 @@
 //! label-reply-guard (UserPromptSubmit).
 //!
 //! When the user's prompt names an option ID (one to three capital letters and
-//! one or two digits, such as A1 or DH2) that the previous reply did not use,
+//! one or two digits, such as A1 or DH2) that the recent replies did not use,
 //! adds a note asking Claude not to read it as a typo for a nearby ID or as
 //! some other option, but to ask first which option is meant. The note lists
-//! the IDs the previous reply used.
+//! the IDs the recent replies used.
 //!
-//! What is read: the prompt, and the final texts of the latest turn that has
-//! any, from the transcript (`transcript_path`; texts before a tool call are
-//! dropped, as in language-guard). Only short prompts are read
+//! What is read: the prompt, and all texts of the latest `REPLIES` turns that
+//! have text, from the last `TAIL_LINES` lines of the transcript
+//! (`transcript_path`), including those before a tool call. Options are often
+//! followed by a tool call and a short closing line, or by a turn that only
+//! answers a notification (such as a background task finishing), and the user
+//! answers the options after those. Only short prompts are read
 //! (`LABEL_REPLY_GUARD_MAX` characters, default 300), since a long one is
 //! usually pasted text whose IDs are not answers. Both texts are read whole,
 //! code and quotes included. An ID is a whole ASCII word of that shape, not
@@ -28,11 +31,13 @@ use crate::input::Input;
 use crate::output::{Finding, Kind};
 
 use super::label_undefined;
-use super::language::{entries, tail, turns};
+use super::language::{entries, is_user_turn, tail};
 
 const ID: &str = "label-reply-guard";
 const TAIL_LINES: usize = 400;
-/// IDs of the previous reply listed in the note at most.
+/// The latest turns with text whose IDs count as offered.
+const REPLIES: usize = 3;
+/// IDs of the recent replies listed in the note at most.
 const LISTED: usize = 12;
 
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9_]+").unwrap());
@@ -79,6 +84,26 @@ fn ids(text: &str, skip: &[String]) -> Vec<String> {
     found
 }
 
+/// Each turn's texts, all of them (texts before a tool call kept), oldest
+/// first; the first entry holds the texts before the first prompt read.
+fn reply_texts(entries: impl Iterator<Item = serde_json::Value>) -> Vec<Vec<String>> {
+    let mut done = Vec::new();
+    let mut last: Vec<String> = Vec::new();
+    for entry in entries {
+        if is_user_turn(&entry) {
+            done.push(std::mem::take(&mut last));
+        } else if entry["type"] == "assistant" {
+            for block in entry["message"]["content"].as_array().into_iter().flatten() {
+                if block["type"] == "text" {
+                    last.push(block["text"].as_str().unwrap_or_default().to_string());
+                }
+            }
+        }
+    }
+    done.push(last);
+    done
+}
+
 pub fn run(input: &Input) -> Vec<Finding> {
     if input.event() != "UserPromptSubmit" {
         return Vec::new();
@@ -103,14 +128,20 @@ pub fn run(input: &Input) -> Vec<Finding> {
     }
     let lines = tail(path, TAIL_LINES);
     // The new prompt may already be in the transcript, ending an empty turn.
-    let Some(previous) = turns(entries(&lines))
+    let recent: Vec<String> = reply_texts(entries(&lines))
         .into_iter()
         .rev()
-        .find(|texts| texts.iter().any(|t| !t.trim().is_empty()))
-    else {
+        .filter(|texts| texts.iter().any(|t| !t.trim().is_empty()))
+        .take(REPLIES)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .flatten()
+        .collect();
+    if recent.is_empty() {
         return Vec::new();
-    };
-    let used = ids(&previous.join("\n"), &skip);
+    }
+    let used = ids(&recent.join("\n"), &skip);
     let missing: Vec<&String> = asked.iter().filter(|a| !used.contains(a)).collect();
     if missing.is_empty() {
         return Vec::new();
@@ -127,8 +158,8 @@ pub fn run(input: &Input) -> Vec<Finding> {
         ID,
         Kind::Context,
         format!(
-            "入力の記号 {} は、直前の返答に無い。入力ミスや別の案とみなして続行せず、どの案のことかを先に質問する。\
-             直前の返答で使用した記号: {listed}",
+            "入力の記号 {} は、直前の {REPLIES} 回の返答に無い。入力ミスや別の案とみなして続行せず、どの案のことかを先に質問する。\
+             直前の {REPLIES} 回の返答で使用した記号: {listed}",
             missing.join("・")
         ),
     )]
