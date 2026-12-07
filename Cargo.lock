@@ -1397,7 +1397,7 @@ dependencies = [
 
 [[package]]
 name = "yhooky"
-version = "0.19.2"
+version = "0.19.3"
 dependencies = [
  "fancy-regex",
  "lindera",
