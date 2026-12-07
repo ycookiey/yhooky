@@ -415,10 +415,7 @@ mod tests {
     fn looks_at_prose_only() {
         let text = found("## 重要なのは\n\n## 手触り");
         assert!(text.contains("手触り"), "words in headings: {text}");
-        assert!(
-            !text.contains("定型句"),
-            "no sentences in headings: {text}"
-        );
+        assert!(!text.contains("定型句"), "no sentences in headings: {text}");
         assert_eq!(found("| 列 | 解像度 |"), "", "table row");
         assert_eq!(found("    重要なのは、これ。"), "", "indented code");
         assert!(found("- a\n    - 重要なのは、これ。").contains("重要なのは"));
