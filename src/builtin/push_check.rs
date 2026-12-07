@@ -62,8 +62,8 @@ pub(crate) fn held_back(command: &str) -> String {
     {
         return String::new();
     }
-    "このコマンドの全体を止めた。`&&` や `;` でつないだほかのコマンド(add・commit など)も実行されていない。\
-     出し直す前に `git status` と `git log -1` で確かめる。"
+    "このコマンドの全体をブロックした。`&&` や `;` で連結したほかのコマンド(add・commit など)も実行されていない。\
+     再実行する前に `git status` と `git log -1` で確認する。"
         .to_string()
 }
 
@@ -87,10 +87,10 @@ pub(crate) fn commits_before_push(command: &str) -> bool {
         .any(|head| GIT_COMMIT.is_match(&crate::shell::unquoted(head)))
 }
 
-const COMMIT_THEN_PUSH: &str = "commit と push を 1 つのコマンドでつないでいる。hook はコマンドが動く前に見るので、\
-     その場で作る commit を push 前の確認(この確認と private-word-guard)が調べられない。\
-     このコマンドの全体を止めた(commit などのつないだコマンドも実行されていない)。commit までを先に出し、push は別のコマンドで出す。\
-     つないだままなら、出し直しても毎回止める。";
+const COMMIT_THEN_PUSH: &str = "commit と push を 1 つのコマンドで連結している。hook はコマンドが実行される前に検査するので、\
+     その場で作成する commit を push 前の確認(この確認と private-word-guard)が検査できない。\
+     このコマンドの全体をブロックした(commit などの連結したコマンドも実行されていない)。commit までを先に実行し、push は別のコマンドで実行する。\
+     連結したままなら、再実行しても毎回ブロックする。";
 
 fn state_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("PUSH_CHECK_STATE_DIR") {
@@ -152,15 +152,15 @@ pub fn run(input: &Input) -> Vec<Finding> {
         return Vec::new();
     }
     let autocrlf = match docs::path("git.md") {
-        Some(path) => format!(" {path} の手順(コミットした中身で確かめる)"),
-        None => "、コミットした中身で確かめる".to_string(),
+        Some(path) => format!(" {path} の手順(コミットした内容で確認する)"),
+        None => "、コミットした内容で確認する".to_string(),
     };
     let mut message = format!(
-        "{}push 前の確認(この repo のこの commit で初回の push なので一度止めた。済んだら同じコマンドを出し直せば通る): \
-         このrepoのCI workflowの run: 行(package.jsonのscript: typecheck / lint / format:check / test / build 等)をそのまま回したか。\
-         toolの単体呼び出しで代用しない(例: eslint単体は同じlint scriptの前段oxlintを飛ばす)。\
-         Windowsのautocrlfでformat:checkが落ちる場合は{autocrlf}。\
-         push 先の決まり(他の session への知らせ・ユーザーの了承)も満たしたか。(push後の作業は post-push-reminder が push の直後に知らせる)",
+        "{}push 前の確認(この repo のこの commit で初回の push なので一度ブロックした。完了したら同じコマンドを再実行すれば通る): \
+         このrepoのCI workflowの run: 行(package.jsonのscript: typecheck / lint / format:check / test / build 等)をそのまま実行したか。\
+         toolの単体呼び出しで代用しない(例: eslint単体は同じlint scriptの前段oxlintをスキップする)。\
+         Windowsのautocrlfでformat:checkが失敗する場合は{autocrlf}。\
+         push 先の規則(他の session への通知・ユーザーの了承)も満たしたか。(push後の作業は post-push-reminder が push の直後に通知する)",
         held_back(&command)
     );
     // `repo` is the top level and HEAD, one per line.
@@ -179,10 +179,10 @@ fn public_review() -> String {
         None => "、次の観点".to_string(),
     };
     format!(
-        "\nこの repo は public で、push する範囲に書き物の変更がある。push する範囲の書き物の変更を、\
+        "\nこの repo は public で、push する範囲に文書の変更がある。push する範囲の文書の変更を、\
          レビュー用の subagent に渡し、書き手を知らない想定利用者として読ませて{aspects}(書き手の環境・作業の経緯・\
-         会話の中だけの呼び名を前提にしていないか・言語がそろっているか・普通の public repo として標準的な形か・\
-         個人の具体を書いていないか)でレビューし、指摘を直してから出し直す。対象は README・md・コード内のコメント・package の説明・commit のメッセージ。"
+         会話の中だけの呼称を前提にしていないか・言語が統一されているか・一般的な public repo として標準的な形式か・\
+         個人の具体的な情報を記載していないか)でレビューし、指摘を修正してから再実行する。対象は README・md・コード内のコメント・package の説明・commit のメッセージ。"
     )
 }
 

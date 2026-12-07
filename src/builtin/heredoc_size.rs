@@ -52,10 +52,10 @@ pub fn run(input: &Input) -> Vec<Finding> {
         ID,
         Kind::Deny,
         format!(
-            "heredoc の本文が長く({lines} 行)、単一引用符を含む。Bash ツールがコマンドを包む処理で \
+            "heredoc の本文が長く({lines} 行)、単一引用符を含む。Bash ツールがコマンドをラップする処理で \
              `unexpected EOF while looking for matching` になり、何も実行されないことがある。\
-             中身を Write ツールでファイルに書き、`python <file>` などで実行する{see}。\
-             このまま試すなら、同じコマンドを出し直せば通る。"
+             内容を Write ツールでファイルに書き込み、`python <file>` などで実行する{see}。\
+             このまま試すなら、同じコマンドを再実行すれば通る。"
         ),
     )]
 }

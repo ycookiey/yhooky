@@ -72,13 +72,13 @@ pub fn run(input: &Input) -> Vec<Finding> {
     if !missing.is_empty() {
         let quoted: String = missing.iter().map(|l| format!("「{l}」")).collect();
         problems.push(format!(
-            "label を A, B, C … の ID で始める(説明から選択肢を指すため)。ID で始まらない label: {quoted}"
+            "label を A, B, C … の ID で始める(説明から選択肢を参照するため)。ID で始まらない label: {quoted}"
         ));
     }
     if !hidden.is_empty() {
         let quoted: String = hidden.iter().map(|l| format!("「{l}」")).collect();
         problems.push(format!(
-            "preview のある質問では description が表示されない。中身は question 文か preview に移し、description は空にする。\
+            "preview のある質問では description が表示されない。内容は question 文か preview に移動し、description は空にする。\
              description のある選択肢: {quoted}"
         ));
     }
@@ -86,8 +86,8 @@ pub fn run(input: &Input) -> Vec<Finding> {
         ID,
         Kind::Deny,
         format!(
-            "{}。直してから呼び直す。長い説明は ysidepaney の note に出し(skill ysidepaney)、question 文には要点と note の題を書く。\
-             質問の前の本文は、長いと表示されないことがあるので頼らない。",
+            "{}。修正してから再度呼び出す。長い説明は ysidepaney の note に出力し(skill ysidepaney)、question 文には要点と note のタイトルを書く。\
+             質問の前の本文は、長いと表示されないことがあるので依存しない。",
             problems.join("。")
         ),
     )]

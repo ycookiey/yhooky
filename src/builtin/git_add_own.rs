@@ -165,16 +165,16 @@ pub fn run(input: &Input) -> Vec<Finding> {
     if !kept.is_empty() {
         let list = kept.join("・");
         parts.push(format!(
-            "{list} は `git stage-own-edit begin` の写しがある。`git add` ではなく `git stage-own-edit stage <file>` で自分の行だけを stage する。\
-             写しが前の作業の残りなら `git stage-own-edit abort <file>` で消してから出し直す。"
+            "{list} は `git stage-own-edit begin` のコピーがある。`git add` ではなく `git stage-own-edit stage <file>` で自分の行だけを stage する。\
+             コピーが前の作業で残ったものなら `git stage-own-edit abort <file>` で削除してから再実行する。"
         ));
     }
     if !unknown.is_empty() {
         let list = unknown.join("・");
         parts.push(format!(
-            "{list} は HEAD と差があり、この session が Edit/Write で最初に変えた file ではない(shell で書き換えたか、他 session の未コミットの変更がある)。\
-             `git diff <file>` で、全部が自分の変更か確かめる。他の変更が混ざるなら、自分の行だけを stage する(git stage-own-edit{see})。\
-             全部が自分の変更なら、同じコマンドを出し直せば通る(この file はこの session で一度だけ止める)。"
+            "{list} は HEAD との差分があり、この session が Edit/Write で最初に変更した file ではない(shell で書き換えたか、他 session の未コミットの変更がある)。\
+             `git diff <file>` で、全部が自分の変更か確認する。他の変更が含まれるなら、自分の行だけを stage する(git stage-own-edit{see})。\
+             全部が自分の変更なら、同じコマンドを再実行すれば通る(この file はこの session で一度だけブロックする)。"
         ));
     }
     vec![Finding::new(ID, Kind::Deny, parts.join(""))]

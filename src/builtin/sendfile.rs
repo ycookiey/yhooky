@@ -244,22 +244,22 @@ pub fn run(input: &Input) -> Vec<Finding> {
     let mut reason = String::new();
     if !posted.is_empty() {
         reason.push_str(&format!(
-            "画像 {} 枚({})を ysidepaney に置いた。画像は SendUserFile で送らない。",
+            "画像 {} 枚({})を ysidepaney に配置した。画像は SendUserFile で送信しない。",
             posted.len(),
             posted.join(" ")
         ));
     }
     if !shown.is_empty() {
         reason.push_str(&format!(
-            "動画 {} 本({})を Explorer で選んだ状態で開き、最小化してタスクバーに置いた。動画は SendUserFile で送らない。",
+            "動画 {} 本({})を Explorer で選択した状態で開き、タスクバーに最小化した。動画は SendUserFile で送信しない。",
             shown.len(),
             shown.join(" ")
         ));
     }
-    reason.push_str("会話では、何を確かめるものかを文で伝える。");
+    reason.push_str("会話では、何を確認するためのものかを文章で伝える。");
     if !rest.is_empty() {
         reason.push_str(&format!(
-            " 残り({})を送るなら、それだけで SendUserFile をもう一度呼ぶ。",
+            " 残り({})を送信するなら、それだけで SendUserFile を再度呼び出す。",
             rest.join(" ")
         ));
     }

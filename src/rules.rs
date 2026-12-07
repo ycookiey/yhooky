@@ -304,7 +304,7 @@ fn evaluate(rule: &RuleDef, input: &Input, repo: &Repo) -> Option<Finding> {
             Finding::new(
                 &rule.id,
                 Kind::Deny,
-                format!("{message}(一度だけ止めた。このまま進めるなら、同じ操作を出し直せば通る)"),
+                format!("{message}(一度だけブロックした。このまま続行するなら、同じ操作を再実行すれば通る)"),
             )
         } else {
             Finding::new(&rule.id, Kind::Context, message)

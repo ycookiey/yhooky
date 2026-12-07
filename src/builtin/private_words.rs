@@ -219,8 +219,8 @@ pub fn run(input: &Input) -> Vec<Finding> {
         Kind::Deny,
         format!(
             "{}push する commit に、個人を推測させうる語の候補({})がある: {}{rest}。\
-             一度止めた。公開されうる repo に出してよいかを考え直す。出さないなら未 push の commit から消す\
-             {see}。問題なければ、同じ push を出し直せば通る。",
+             一度ブロックした。公開されうる repo に含めてよいかを再検討する。含めないなら未 push の commit から削除する\
+             {see}。問題なければ、同じ push を再実行すれば通る。",
             held_back(&command),
             file.display(),
             all[..all.len().min(LIMIT)].join("、")

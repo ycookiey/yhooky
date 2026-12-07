@@ -298,11 +298,11 @@ fn verb_note(text: &str) -> Option<String> {
     };
     // The rule numbers belong to the document, so they go with its pointer.
     let axis = match docs::path("external-japanese.md") {
-        Some(path) => format!("規則1(具体的な語を選ぶ)とは別の軸({path} の規則19)。"),
-        None => "具体的な語を選ぶこととは別の軸。".to_string(),
+        Some(path) => format!("規則1(具体的な語を選ぶ)とは別の観点({path} の規則19)。"),
+        None => "具体的な語を選ぶこととは別の観点。".to_string(),
     };
     Some(format!(
-        "外に出る日本語の文に、熟語でない動詞(和語)がある: {}{rest}。熟語で言うほうが通るかを考え直す。置き換えは任意。{axis}",
+        "外部向けの日本語の文に、熟語でない動詞(和語)がある: {}{rest}。熟語で表現するほうが伝わるかを再検討する。置き換えは任意。{axis}",
         words.join("・")
     ))
 }
@@ -315,7 +315,7 @@ fn phrase_note(text: &str) -> Option<String> {
     }
     let lines: String = found.iter().map(|line| format!("\n- {line}")).collect();
     Some(format!(
-        "外に出る日本語の文に、見直す言い回しがある。直すかは文脈で決める。{lines}"
+        "外部向けの日本語の文に、見直す表現がある。修正するかは文脈で判断する。{lines}"
     ))
 }
 
@@ -343,7 +343,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
             ID,
             Kind::Deny,
             format!(
-                "{note}\n送ったり公開したりした文は、後で直しても相手に届いたものが残るので、その前に一度止めた。このまま進めるなら、同じ操作を出し直せば通る。"
+                "{note}\n送信・公開した文は、後で修正しても相手に届いたものが残るので、その前に一度ブロックした。このまま続行するなら、同じ操作を再実行すれば通る。"
             ),
         )
     } else {

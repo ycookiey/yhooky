@@ -161,10 +161,10 @@ pub fn run(input: &Input) -> Vec<Finding> {
     }
     let places = places(&rest);
     if places.contains(&Place::Single) {
-        where_.push("単一引用('…'・$'…')の中");
+        where_.push("単一引用符('…'・$'…')の中");
     }
     if places.contains(&Place::DoubleSpecial) {
-        where_.push("二重引用の中で `$`・`` ` ``・`\"` の直前(縮んだ `\\` がその文字を打ち消す。`\"…\\\\$k\"` の `$k` が展開されない)");
+        where_.push("二重引用符の中で `$`・`` ` ``・`\"` の直前(変換後の `\\` がその文字をエスケープする。`\"…\\\\$k\"` の `$k` が展開されない)");
     }
     let see = docs::pointer("(", "bash.md", ")");
     let finding = if where_.is_empty()
@@ -175,10 +175,10 @@ pub fn run(input: &Input) -> Vec<Finding> {
             ID,
             Kind::Deny,
             format!(
-                "Bash ツールは実行の前に `\\\\` を `\\` 1 本に縮める{see}。\
+                "Bash ツールは実行の前に `\\\\` を `\\` 1 つに変換する{see}。\
                  インラインのスクリプト(node -e・python -c・sed・awk 等)の中の `\\\\` は、スクリプトが受け取る文字が変わる\
-                 (置換文字列の `\\\\r\\\\n`、JS の `'\\\\n'` が壊れた)。中身を Write ツールでファイルに書いて実行する\
-                 (node <file>・python <file>・sed -f <file>)。意図どおりなら同じコマンドを出し直せば通す。"
+                 (置換文字列の `\\\\r\\\\n`、JS の `'\\\\n'` が壊れた)。内容を Write ツールでファイルに書き込んで実行する\
+                 (node <file>・python <file>・sed -f <file>)。意図どおりなら同じコマンドを再実行すれば通す。"
             ),
         )
     } else if where_.is_empty() {
@@ -186,8 +186,8 @@ pub fn run(input: &Input) -> Vec<Finding> {
             ID,
             Kind::Context,
             format!(
-                "このコマンドの `\\\\` は、実行の前に `\\` 1 本に縮んだ{see}。\
-                 二重引用の中や引用の外なら bash が同じ結果にすることが多いが、出力が意図どおりか確かめる。"
+                "このコマンドの `\\\\` は、実行の前に `\\` 1 つに変換された{see}。\
+                 二重引用符の中や引用符の外なら bash が同じ結果にすることが多いが、出力が意図どおりか確認する。"
             ),
         )
     } else {
@@ -195,9 +195,9 @@ pub fn run(input: &Input) -> Vec<Finding> {
             ID,
             Kind::Deny,
             format!(
-                "Bash ツールは実行の前に `\\\\` を `\\` 1 本に縮める{see}。{}の `\\\\` は、\
-                 書いたとおりには渡らない。単一引用で書けるなら単一引用にする。でなければ、中身を Write ツールでファイルに書いてから、\
-                 そのファイルを実行する・読ませる(スクリプトはファイルにして python <file>、データはファイルで渡す)。",
+                "Bash ツールは実行の前に `\\\\` を `\\` 1 つに変換する{see}。{}の `\\\\` は、\
+                 書いたとおりには渡らない。単一引用符で書けるなら単一引用符にする。でなければ、内容を Write ツールでファイルに書き込んでから、\
+                 そのファイルを実行する・読み込ませる(スクリプトはファイルにして python <file>、データはファイルで渡す)。",
                 where_.join("・")
             ),
         )

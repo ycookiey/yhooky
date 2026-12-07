@@ -148,7 +148,7 @@ fn stage_own_edit_stops_the_first_edit_of_a_changed_file() {
     assert!(
         stale[0]
             .message
-            .contains("store にある写しは今の file と違う"),
+            .contains("store にあるコピーは現在の file と異なる"),
         "says the copy is stale: {}",
         stale[0].message
     );
@@ -514,7 +514,7 @@ fn git_add_own_check_stops_adding_a_file_with_changes_not_known_as_own() {
     assert!(
         first[0]
             .message
-            .starts_with("sub/dirty.md は HEAD と差があり")
+            .starts_with("sub/dirty.md は HEAD との差分があり")
     );
     assert!(matches!(first[0].kind, yhooky::output::Kind::Deny));
     assert!(

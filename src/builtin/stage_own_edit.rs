@@ -154,7 +154,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
         return Vec::new();
     }
     let stale = if kept.is_some() {
-        "store にある写しは今の file と違う(以前の begin の残りか、他 session の begin の後に変わったもの)。"
+        "store にあるコピーは現在の file と異なる(以前の begin で残ったものか、他 session の begin の後に変更されたもの)。"
     } else {
         ""
     };
@@ -163,10 +163,10 @@ pub fn run(input: &Input) -> Vec<Finding> {
         ID,
         Kind::Deny,
         format!(
-            "{rel} には HEAD からの未コミットの変更がある(他 session の作業かもしれない)。この file の初回の編集なので一度止めた。{stale}\
+            "{rel} には HEAD からの未コミットの変更がある(他 session の作業かもしれない)。この file の初回の編集なので一度ブロックした。{stale}\
              今回の編集を後で単独で commit するなら、先に `git stage-own-edit begin {rel}` を repo の top で実行してから、\
-             同じ編集を出し直す(commit 時は `git stage-own-edit stage {rel}` で自分の行だけを stage する{see})。\
-             単独で commit しないなら、そのまま出し直せば通る。"
+             同じ編集を再実行する(commit 時は `git stage-own-edit stage {rel}` で自分の行だけを stage する{see})。\
+             単独で commit しないなら、そのまま再実行すれば通る。"
         ),
     )]
 }

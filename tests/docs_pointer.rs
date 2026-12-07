@@ -24,7 +24,7 @@ fn points_to_the_docs_folder_only_when_set() {
     assert_eq!(yhooky::docs::path("bash.md"), None);
     assert_eq!(yhooky::docs::pointer("(", "bash.md", ")"), "");
     let note = backslash_note();
-    assert!(note.contains("1 本に縮んだ。"), "{note}");
+    assert!(note.contains("1 つに変換された。"), "{note}");
     assert!(!note.contains("bash.md"), "{note}");
 
     unsafe { std::env::set_var("YHOOKY_DOCS_DIR", "  ") };
@@ -41,7 +41,7 @@ fn points_to_the_docs_folder_only_when_set() {
     );
     let note = backslash_note();
     assert!(
-        note.contains("1 本に縮んだ(/home/u/docs/bash.md)。"),
+        note.contains("1 つに変換された(/home/u/docs/bash.md)。"),
         "{note}"
     );
 }

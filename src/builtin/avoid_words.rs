@@ -184,7 +184,7 @@ fn message(found: &[&Entry], table: &Path) -> String {
         String::new()
     };
     format!(
-        "外に出る文に、使わないと決めた語がある({})。代わりの言い方で書き直す。{lines}{rest}",
+        "外部向けの文に、使用しないと定めた語がある({})。代替の表現で書き直す。{lines}{rest}",
         table.display()
     )
 }
@@ -214,7 +214,7 @@ fn check(input: &Input, table: &Path) -> Vec<Finding> {
             ID,
             Kind::Deny,
             format!(
-                "{note}\n送ったり公開したりした文は、後で直しても相手に届いたものが残るので、その前に一度止めた。このまま進めるなら、同じ操作を出し直せば通る。"
+                "{note}\n送信・公開した文は、後で修正しても相手に届いたものが残るので、その前に一度ブロックした。このまま続行するなら、同じ操作を再実行すれば通る。"
             ),
         )];
     }

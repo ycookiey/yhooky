@@ -309,20 +309,20 @@ pub fn notes(text: &str) -> Vec<String> {
     let mut notes = Vec::new();
     if !translated.is_empty() {
         notes.push(format!(
-            "英語の直訳の語: {}。ソフトウェアの文脈なら、定着した言い方(バージョン・リグレッション・デグレ)か具体的な説明にする。\
+            "英語の直訳の語: {}。ソフトウェアの文脈なら、定着した表現(バージョン・リグレッション・デグレ)か具体的な説明にする。\
              出版物や製品の種類を表す「版」、回帰テスト・回帰分析など定着した用語なら残してよい。",
             translated.join("・")
         ));
     }
     if !metaphors.is_empty() {
         notes.push(format!(
-            "英語の直訳の比喩: {}。ふだん使う動詞か、起きることをそのまま書く。文字どおりの動作や状態の変化なら残してよい。",
+            "英語の直訳の比喩: {}。ふだん使う動詞か、発生する事象をそのまま書く。文字どおりの動作や状態の変化なら残してよい。",
             metaphors.join("・")
         ));
     }
     if !empty.is_empty() {
         notes.push(format!(
-            "中身の無いことの多い語: {}。比喩や飾りなら、ふだん使う言い方にする。文字どおりの意味や、文脈上必要な意味を担うなら残してよい。",
+            "内容の無いことの多い語: {}。比喩や装飾なら、ふだん使う表現にする。文字どおりの意味や、文脈上必要な意味を担うなら残してよい。",
             empty.join("・")
         ));
     }
@@ -334,7 +334,7 @@ pub fn notes(text: &str) -> Vec<String> {
             .map(|(label, keep)| format!("{label}: {keep}。"))
             .collect();
         notes.push(format!(
-            "決まり文句: {}。前置きや飾りなら削り、本題から書く。評価や主張そのものを担うなら、述語に移すなどして意味を残す。{keeps}",
+            "定型句: {}。前置きや装飾なら削除し、本題から書く。評価や主張そのものを担うなら、述語に移すなどして意味を残す。{keeps}",
             labels.join("・")
         ));
     }
@@ -416,7 +416,7 @@ mod tests {
         let text = found("## 重要なのは\n\n## 手触り");
         assert!(text.contains("手触り"), "words in headings: {text}");
         assert!(
-            !text.contains("決まり文句"),
+            !text.contains("定型句"),
             "no sentences in headings: {text}"
         );
         assert_eq!(found("| 列 | 解像度 |"), "", "table row");
