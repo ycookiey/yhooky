@@ -29,7 +29,10 @@
 //! after this session's last edit (from the shell, or by another session)
 //! may hold lines that are not this session's (2026-12-07: a mark days old
 //! let `git add` take another session's line, added after the edit, along
-//! with this session's rewrite of the file from a script).
+//! with this session's rewrite of the file from a script). An edit that
+//! begins on a file changed since the hash was recorded would record those
+//! changes as this session's: the mark notes instead that the file changed,
+//! and keeps that for the rest of the session.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -98,10 +101,15 @@ pub(crate) fn content_hash(path: &Path) -> Option<String> {
         .map(|bytes| sha1_smol::Sha1::from(bytes).digest().to_string())
 }
 
+/// What an own mark holds, in place of a hash, once the file was found
+/// changed since this session's last edit, as the next edit began. The
+/// mark stays so for the rest of the session.
+const CHANGED: &str = "changed";
+
 /// Whether the file at `path` is as this session's last Edit, Write or
 /// MultiEdit left it, by the hash its own mark recorded. A mark without a
-/// hash (written before the first edit finished, or by an older yhooky)
-/// does not match.
+/// hash (written before the first edit finished, or by an older yhooky),
+/// or one that holds `CHANGED`, does not match.
 pub(crate) fn as_last_edited(mark: &Path, path: &Path) -> bool {
     let Ok(recorded) = fs::read_to_string(mark) else {
         return false;
@@ -164,6 +172,9 @@ fn record_edit(input: &Input) {
     if !mark.is_file() {
         return;
     }
+    if fs::read_to_string(&mark).is_ok_and(|recorded| recorded.trim() == CHANGED) {
+        return;
+    }
     if let Some(hash) = content_hash(&path) {
         let _ = fs::write(&mark, hash);
     }
@@ -200,6 +211,16 @@ pub fn run(input: &Input) -> Vec<Finding> {
             && fs::write(&mark, "").is_ok()
     };
     if mark.exists() {
+        // Changed since this session's last edit: this edit's hash would
+        // take those changes in as its own.
+        let recorded = fs::read_to_string(&mark).unwrap_or_default();
+        let recorded = recorded.trim();
+        if !recorded.is_empty()
+            && recorded != CHANGED
+            && content_hash(&path).as_deref() != Some(recorded)
+        {
+            let _ = fs::write(&mark, CHANGED);
+        }
         return Vec::new();
     }
     if unchanged(&top, &rel) {

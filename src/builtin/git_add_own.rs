@@ -12,8 +12,8 @@
 //!   holds only this session's changes, and goes through;
 //! - a file with a copy kept by `git stage-own-edit begin` is stopped each
 //!   time: its own lines are staged with `git stage-own-edit stage`;
-//! - any other file, including a marked file that changed after this
-//!   session's last edit (from the shell, or by another session), is
+//! - any other file, including a marked file that changed after one of this
+//!   session's edits (from the shell, or by another session), is
 //!   stopped once per session and file, to look at its diff first; the same
 //!   command sent again goes through.
 //!
@@ -172,7 +172,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
     if !unknown.is_empty() {
         let list = unknown.join("・");
         parts.push(format!(
-            "{list} は HEAD との差分があり、この session の Edit/Write だけで変更した file と確認できない(最初の変更が Edit/Write ではないか、最後の Edit/Write の後に変更された。shell で書き換えたか、他 session の未コミットの変更がある)。\
+            "{list} は HEAD との差分があり、この session の Edit/Write だけで変更した file と確認できない(最初の変更が Edit/Write ではないか、この session の Edit/Write の後に変更された。shell で書き換えたか、他 session の未コミットの変更がある)。\
              `git diff <file>` で、全部が自分の変更か確認する。他の変更が含まれるなら、自分の行だけを stage する(git stage-own-edit{see})。\
              全部が自分の変更なら、同じコマンドを再実行すれば通る(この file はこの session で一度だけブロックする)。"
         ));

@@ -595,10 +595,17 @@ fn git_add_own_check_trusts_a_mark_only_while_the_file_is_as_last_edited() {
     git(&["init", "-q"]);
     git(&["config", "user.email", "t@example.com"]);
     git(&["config", "user.name", "t"]);
-    for file in ["edited.md", "shell.md", "old.md", "multi.md"] {
+    for file in ["edited.md", "shell.md", "old.md", "multi.md", "later.md"] {
         std::fs::write(repo.join(file), "one\n").unwrap();
     }
-    git(&["add", "edited.md", "shell.md", "old.md", "multi.md"]);
+    git(&[
+        "add",
+        "edited.md",
+        "shell.md",
+        "old.md",
+        "multi.md",
+        "later.md",
+    ]);
     git(&["commit", "-q", "-m", "x"]);
     let repo_dir = repo.to_string_lossy().replace('\\', "/");
     let session = |name: &str| format!("{name}-{}", std::process::id());
@@ -674,6 +681,34 @@ fn git_add_own_check_trusts_a_mark_only_while_the_file_is_as_last_edited() {
     );
     assert!(matches!(stopped[0].kind, yhooky::output::Kind::Deny));
     assert!(add("shell.md", "own1").is_empty(), "sent again");
+
+    // Another session adds a line, then this session edits the file again:
+    // that edit's hash would take the other line in, so the mark notes that
+    // the file changed, and later edits do not record a hash.
+    assert!(edit("PreToolUse", "Edit", "later.md", "own5").is_empty());
+    std::fs::write(repo.join("later.md"), "two\n").unwrap();
+    assert!(edit("PostToolUse", "Edit", "later.md", "own5").is_empty());
+    std::fs::write(repo.join("later.md"), "two\nother\n").unwrap();
+    assert!(edit("PreToolUse", "Edit", "later.md", "own5").is_empty());
+    assert_eq!(
+        std::fs::read_to_string(mark("own5", "later.md")).unwrap(),
+        "changed"
+    );
+    std::fs::write(repo.join("later.md"), "three\nother\n").unwrap();
+    assert!(edit("PostToolUse", "Edit", "later.md", "own5").is_empty());
+    assert!(edit("PreToolUse", "Edit", "later.md", "own5").is_empty());
+    std::fs::write(repo.join("later.md"), "four\nother\n").unwrap();
+    assert!(edit("PostToolUse", "Edit", "later.md", "own5").is_empty());
+    assert_eq!(
+        std::fs::read_to_string(mark("own5", "later.md")).unwrap(),
+        "changed"
+    );
+    assert_eq!(
+        add("later.md", "own5").len(),
+        1,
+        "edited again after another change"
+    );
+    assert!(add("later.md", "own5").is_empty(), "sent again");
 
     // A mark without a hash (an older yhooky's, or one whose edit has not
     // finished) is not trusted.
