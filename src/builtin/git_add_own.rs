@@ -6,14 +6,15 @@
 //! would put it into the index whole, with another session's uncommitted
 //! lines. So before `git add` takes a tracked file that differs from HEAD:
 //!
-//! - a file whose first change this session made with Edit or Write
-//!   (stage-own-edit-reminder's mark), and which is still as this session's
-//!   last Edit, Write or MultiEdit left it (the hash the mark recorded),
-//!   holds only this session's changes, and goes through;
+//! - a file whose first Edit or Write in this session went through without
+//!   a stop (stage-own-edit-reminder's mark), and which is still as this
+//!   session's last Edit, Write or MultiEdit left it (the hash the mark
+//!   recorded), goes through;
 //! - a file with a copy kept by `git stage-own-edit begin` is stopped each
 //!   time: its own lines are staged with `git stage-own-edit stage`;
-//! - any other file, including a marked file that changed after one of this
-//!   session's edits (from the shell, or by another session), is
+//! - any other file, including a file whose first edit was stopped for
+//!   changes already in it, and a marked file that changed after one of
+//!   this session's edits (from the shell, or by another session), is
 //!   stopped once per session and file, to look at its diff first; the same
 //!   command sent again goes through.
 //!

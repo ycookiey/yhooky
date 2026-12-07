@@ -595,17 +595,18 @@ fn git_add_own_check_trusts_a_mark_only_while_the_file_is_as_last_edited() {
     git(&["init", "-q"]);
     git(&["config", "user.email", "t@example.com"]);
     git(&["config", "user.name", "t"]);
-    for file in ["edited.md", "shell.md", "old.md", "multi.md", "later.md"] {
-        std::fs::write(repo.join(file), "one\n").unwrap();
-    }
-    git(&[
-        "add",
+    let files = [
         "edited.md",
         "shell.md",
         "old.md",
         "multi.md",
         "later.md",
-    ]);
+        "stopped.md",
+    ];
+    for file in files {
+        std::fs::write(repo.join(file), "one\n").unwrap();
+    }
+    git(&[&["add"][..], &files[..]].concat());
     git(&["commit", "-q", "-m", "x"]);
     let repo_dir = repo.to_string_lossy().replace('\\', "/");
     let session = |name: &str| format!("{name}-{}", std::process::id());
@@ -709,6 +710,36 @@ fn git_add_own_check_trusts_a_mark_only_while_the_file_is_as_last_edited() {
         "edited again after another change"
     );
     assert!(add("later.md", "own5").is_empty(), "sent again");
+
+    // The first edit is stopped for changes already in the file (another
+    // session's, perhaps), and sent again: it goes through, but `git add`
+    // still stops once, since the file holds those changes.
+    std::fs::write(repo.join("stopped.md"), "two\n").unwrap();
+    let first = edit("PreToolUse", "Edit", "stopped.md", "own6");
+    assert_eq!(first.len(), 1, "the first edit of a changed file");
+    assert!(matches!(first[0].kind, yhooky::output::Kind::Deny));
+    assert_eq!(
+        std::fs::read_to_string(mark("own6", "stopped.md")).unwrap(),
+        "changed"
+    );
+    assert!(
+        edit("PreToolUse", "Edit", "stopped.md", "own6").is_empty(),
+        "the edit sent again"
+    );
+    std::fs::write(repo.join("stopped.md"), "two\nmine\n").unwrap();
+    assert!(edit("PostToolUse", "Edit", "stopped.md", "own6").is_empty());
+    assert_eq!(
+        std::fs::read_to_string(mark("own6", "stopped.md")).unwrap(),
+        "changed"
+    );
+    let stopped = add("stopped.md", "own6");
+    assert_eq!(stopped.len(), 1, "after a stopped first edit");
+    assert!(
+        stopped[0]
+            .message
+            .starts_with("stopped.md は HEAD との差分があり")
+    );
+    assert!(add("stopped.md", "own6").is_empty(), "sent again");
 
     // A mark without a hash (an older yhooky's, or one whose edit has not
     // finished) is not trusted.
