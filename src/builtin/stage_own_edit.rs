@@ -33,9 +33,9 @@
 //! begins on a file changed since the hash was recorded would record those
 //! changes as this session's: the mark notes instead that the file changed,
 //! and keeps that for the rest of the session. The mark of a file whose
-//! edit was stopped for changes already in it is written that way from the
-//! start: the edit sent again goes through, but those changes may be
-//! another session's.
+//! first edit was stopped for changes already in it, or went through on a
+//! `begin` copy, is written that way from the start: the edits go through,
+//! but the changes in the file before them may be another session's.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -107,7 +107,8 @@ pub(crate) fn content_hash(path: &Path) -> Option<String> {
 /// What an own mark holds, in place of a hash, once the file was found
 /// changed since this session's last edit, as the next edit began, or
 /// when the session's first edit of the file was stopped for changes
-/// already in it. The mark stays so for the rest of the session.
+/// already in it or went through on a `begin` copy. The mark stays so for
+/// the rest of the session.
 const CHANGED: &str = "changed";
 
 /// Whether the file at `path` is as this session's last Edit, Write or
@@ -237,8 +238,10 @@ pub fn run(input: &Input) -> Vec<Finding> {
     };
     let kept = fs::read(&copy).ok();
     if kept.is_some() && kept == fs::read(&path).ok() {
-        // Kept by `begin` just now: the edits from here on are this one's.
-        let _ = remember("");
+        // Kept by `begin` just now: the edit goes through, but the file
+        // may hold another session's lines, so `git add` is not trusted
+        // with it (git-add-own-check asks for `git stage-own-edit stage`).
+        let _ = remember(CHANGED);
         return Vec::new();
     }
     // The file holds changes that may not be this session's: the edit sent

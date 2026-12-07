@@ -602,6 +602,7 @@ fn git_add_own_check_trusts_a_mark_only_while_the_file_is_as_last_edited() {
         "multi.md",
         "later.md",
         "stopped.md",
+        "kept.md",
     ];
     for file in files {
         std::fs::write(repo.join(file), "one\n").unwrap();
@@ -740,6 +741,36 @@ fn git_add_own_check_trusts_a_mark_only_while_the_file_is_as_last_edited() {
             .starts_with("stopped.md は HEAD との差分があり")
     );
     assert!(add("stopped.md", "own6").is_empty(), "sent again");
+
+    // The first edit goes through on a copy `git stage-own-edit begin` kept
+    // of a file that already held changes: `git add` is stopped every time
+    // while the copy is there, and asks for `git stage-own-edit stage`.
+    std::fs::write(repo.join("kept.md"), "one\nother\n").unwrap();
+    let store = repo.join(".git").join("stage-own-edit");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(store.join(hash("kept.md")), "one\nother\n").unwrap();
+    assert!(
+        edit("PreToolUse", "Edit", "kept.md", "own7").is_empty(),
+        "the edit on a begin copy"
+    );
+    assert_eq!(
+        std::fs::read_to_string(mark("own7", "kept.md")).unwrap(),
+        "changed"
+    );
+    std::fs::write(repo.join("kept.md"), "one\nother\nmine\n").unwrap();
+    assert!(edit("PostToolUse", "Edit", "kept.md", "own7").is_empty());
+    assert_eq!(
+        std::fs::read_to_string(mark("own7", "kept.md")).unwrap(),
+        "changed"
+    );
+    let stopped = add("kept.md", "own7");
+    assert_eq!(stopped.len(), 1, "after an edit on a begin copy");
+    assert!(stopped[0].message.contains("git stage-own-edit stage"));
+    assert_eq!(
+        add("kept.md", "own7").len(),
+        1,
+        "sent again, while the copy is there"
+    );
 
     // A mark without a hash (an older yhooky's, or one whose edit has not
     // finished) is not trusted.
