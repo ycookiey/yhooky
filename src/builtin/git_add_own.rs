@@ -7,12 +7,15 @@
 //! lines. So before `git add` takes a tracked file that differs from HEAD:
 //!
 //! - a file whose first change this session made with Edit or Write
-//!   (stage-own-edit-reminder's mark) holds only this session's changes,
-//!   and goes through;
+//!   (stage-own-edit-reminder's mark), and which is still as this session's
+//!   last Edit, Write or MultiEdit left it (the hash the mark recorded),
+//!   holds only this session's changes, and goes through;
 //! - a file with a copy kept by `git stage-own-edit begin` is stopped each
 //!   time: its own lines are staged with `git stage-own-edit stage`;
-//! - any other file is stopped once per session and file, to look at its
-//!   diff first; the same command sent again goes through.
+//! - any other file, including a marked file that changed after this
+//!   session's last edit (from the shell, or by another session), is
+//!   stopped once per session and file, to look at its diff first; the same
+//!   command sent again goes through.
 //!
 //! Only files named one by one are checked; `-A`, `.`, folders and globs
 //! are not.
@@ -20,7 +23,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use super::stage_own_edit::{begin_copy, git, own_mark, path_hash, session, unchanged};
+use super::stage_own_edit::{
+    as_last_edited, begin_copy, git, own_mark, path_hash, session, tracked_rel, unchanged,
+};
 use crate::docs;
 use crate::input::Input;
 use crate::output::{Finding, Kind};
@@ -92,10 +97,10 @@ fn added_paths(head: &str) -> Vec<String> {
     paths
 }
 
-/// A named file `git add` would take: its repository's top and its path
-/// from there. None for a folder, a glob, a file git does not track or one
-/// outside a repository.
-fn tracked(dir: &str, path: &str) -> Option<(PathBuf, String)> {
+/// A named file `git add` would take: the file, its repository's top and
+/// its path from there. None for a folder, a glob, a file git does not
+/// track or one outside a repository.
+fn tracked(dir: &str, path: &str) -> Option<(PathBuf, PathBuf, String)> {
     if path.contains(['*', '?', '[']) {
         return None;
     }
@@ -103,14 +108,9 @@ fn tracked(dir: &str, path: &str) -> Option<(PathBuf, String)> {
     if !full.is_file() {
         return None;
     }
-    let (parent, name) = (full.parent()?, full.file_name()?.to_string_lossy());
-    let top = git(parent, &["rev-parse", "--show-toplevel"])?;
-    let rel = git(
-        parent,
-        &["ls-files", "--full-name", "--error-unmatch", "--", &name],
-    )
-    .filter(|rel| !rel.is_empty())?;
-    Some((PathBuf::from(windows_path(&top)), rel))
+    let top = git(full.parent()?, &["rev-parse", "--show-toplevel"])?;
+    let rel = tracked_rel(&full)?;
+    Some((full, PathBuf::from(windows_path(&top)), rel))
 }
 
 /// Notes that the file `hash` names was stopped in this session:
@@ -140,14 +140,14 @@ pub fn run(input: &Input) -> Vec<Finding> {
     let mut unknown = Vec::new();
     for (dir, head) in parts_with_dirs(&input.command(), &input.cwd()) {
         for path in added_paths(&head) {
-            let Some((top, rel)) = tracked(&dir, &path) else {
+            let Some((full, top, rel)) = tracked(&dir, &path) else {
                 continue;
             };
             if unchanged(&top, &rel) {
                 continue;
             }
             let hash = path_hash(&rel);
-            if own_mark(input, &hash).exists() {
+            if as_last_edited(&own_mark(input, &hash), &full) {
                 continue;
             }
             if begin_copy(&top, &hash).is_some_and(|copy| Path::new(&copy).is_file()) {
@@ -172,7 +172,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
     if !unknown.is_empty() {
         let list = unknown.join("・");
         parts.push(format!(
-            "{list} は HEAD との差分があり、この session が Edit/Write で最初に変更した file ではない(shell で書き換えたか、他 session の未コミットの変更がある)。\
+            "{list} は HEAD との差分があり、この session の Edit/Write だけで変更した file と確認できない(最初の変更が Edit/Write ではないか、最後の Edit/Write の後に変更された。shell で書き換えたか、他 session の未コミットの変更がある)。\
              `git diff <file>` で、全部が自分の変更か確認する。他の変更が含まれるなら、自分の行だけを stage する(git stage-own-edit{see})。\
              全部が自分の変更なら、同じコマンドを再実行すれば通る(この file はこの session で一度だけブロックする)。"
         ));

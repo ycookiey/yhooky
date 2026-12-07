@@ -498,13 +498,14 @@ fn git_add_own_check_stops_adding_a_file_with_changes_not_known_as_own() {
         let input = yhooky::input::Input::parse(&raw.to_string()).unwrap();
         yhooky::builtin::git_add_own::run(&input)
     };
-    // Session add1 made the first change to mine.md with Edit (stage-own-edit-reminder's mark).
+    // Session add1 made the first change to mine.md with Edit, and it is as
+    // that edit left it (stage-own-edit-reminder's mark, with its hash).
     let own = std::env::temp_dir()
         .join("claude-stage-own-edit-reminder")
         .join(format!("add1-{}", std::process::id()))
         .join(hash("mine.md"));
     std::fs::create_dir_all(own.parent().unwrap()).unwrap();
-    std::fs::write(&own, "").unwrap();
+    std::fs::write(&own, hash("two\n")).unwrap();
     assert!(
         run("git add mine.md", &repo_dir, "add1").is_empty(),
         "a file this session changed first with Edit"
@@ -573,4 +574,120 @@ fn git_add_own_check_stops_adding_a_file_with_changes_not_known_as_own() {
         run("git add sub/dirty.md", &elsewhere, "add6").is_empty(),
         "the path from another folder names no file"
     );
+}
+
+#[test]
+fn git_add_own_check_trusts_a_mark_only_while_the_file_is_as_last_edited() {
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    let git = |args: &[&str]| {
+        assert!(
+            Command::new("git")
+                .arg("-C")
+                .arg(repo)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        )
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "t@example.com"]);
+    git(&["config", "user.name", "t"]);
+    for file in ["edited.md", "shell.md", "old.md", "multi.md"] {
+        std::fs::write(repo.join(file), "one\n").unwrap();
+    }
+    git(&["add", "edited.md", "shell.md", "old.md", "multi.md"]);
+    git(&["commit", "-q", "-m", "x"]);
+    let repo_dir = repo.to_string_lossy().replace('\\', "/");
+    let session = |name: &str| format!("{name}-{}", std::process::id());
+    let hash = |text: &str| sha1_smol::Sha1::from(text).digest().to_string();
+    let mark = |name: &str, file: &str| {
+        std::env::temp_dir()
+            .join("claude-stage-own-edit-reminder")
+            .join(session(name))
+            .join(hash(file))
+    };
+    let edit = |event: &str, tool: &str, file: &str, name: &str| {
+        let raw = serde_json::json!({
+            "hook_event_name": event,
+            "tool_name": tool,
+            "session_id": session(name),
+            "tool_input": { "file_path": repo.join(file).to_string_lossy() },
+        });
+        let input = yhooky::input::Input::parse(&raw.to_string()).unwrap();
+        yhooky::builtin::stage_own_edit::run(&input)
+    };
+    let add = |file: &str, name: &str| {
+        let raw = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "session_id": session(name),
+            "cwd": repo_dir,
+            "tool_input": { "command": format!("git add {file}") },
+        });
+        let input = yhooky::input::Input::parse(&raw.to_string()).unwrap();
+        yhooky::builtin::git_add_own::run(&input)
+    };
+
+    // Session own1 edits edited.md while it is as in HEAD: the mark is
+    // written before the edit, and the hash after it.
+    assert!(edit("PreToolUse", "Edit", "edited.md", "own1").is_empty());
+    assert_eq!(
+        std::fs::read_to_string(mark("own1", "edited.md")).unwrap(),
+        ""
+    );
+    std::fs::write(repo.join("edited.md"), "two\n").unwrap();
+    assert!(edit("PostToolUse", "Edit", "edited.md", "own1").is_empty());
+    assert_eq!(
+        std::fs::read_to_string(mark("own1", "edited.md")).unwrap(),
+        hash("two\n")
+    );
+    assert!(
+        add("edited.md", "own1").is_empty(),
+        "as this session's last edit left it"
+    );
+    // A second edit records the file as it leaves it.
+    assert!(edit("PreToolUse", "Edit", "edited.md", "own1").is_empty());
+    std::fs::write(repo.join("edited.md"), "three\n").unwrap();
+    assert!(edit("PostToolUse", "Write", "edited.md", "own1").is_empty());
+    assert!(add("edited.md", "own1").is_empty(), "after a second edit");
+
+    // MultiEdit records the hash as well.
+    assert!(edit("PreToolUse", "Edit", "multi.md", "own1").is_empty());
+    std::fs::write(repo.join("multi.md"), "two\n").unwrap();
+    assert!(edit("PostToolUse", "MultiEdit", "multi.md", "own1").is_empty());
+    assert!(add("multi.md", "own1").is_empty(), "after a MultiEdit");
+
+    // Then the file changes another way (a script, or another session).
+    assert!(edit("PreToolUse", "Edit", "shell.md", "own1").is_empty());
+    std::fs::write(repo.join("shell.md"), "two\n").unwrap();
+    assert!(edit("PostToolUse", "Edit", "shell.md", "own1").is_empty());
+    std::fs::write(repo.join("shell.md"), "two\nother\n").unwrap();
+    let stopped = add("shell.md", "own1");
+    assert_eq!(stopped.len(), 1, "changed after the last edit");
+    assert!(
+        stopped[0]
+            .message
+            .starts_with("shell.md は HEAD との差分があり")
+    );
+    assert!(matches!(stopped[0].kind, yhooky::output::Kind::Deny));
+    assert!(add("shell.md", "own1").is_empty(), "sent again");
+
+    // A mark without a hash (an older yhooky's, or one whose edit has not
+    // finished) is not trusted.
+    std::fs::write(repo.join("old.md"), "two\n").unwrap();
+    std::fs::create_dir_all(mark("own2", "old.md").parent().unwrap()).unwrap();
+    std::fs::write(mark("own2", "old.md"), "").unwrap();
+    assert_eq!(add("old.md", "own2").len(), 1, "a mark without a hash");
+    assert!(add("old.md", "own2").is_empty(), "sent again");
+
+    // No mark: stopped once, as before.
+    assert_eq!(add("edited.md", "own3").len(), 1, "no mark");
+    assert!(add("edited.md", "own3").is_empty(), "sent again");
+
+    // A PostToolUse never makes a mark: the first edit's PreToolUse does.
+    assert!(edit("PostToolUse", "Edit", "old.md", "own4").is_empty());
+    assert!(!mark("own4", "old.md").exists());
 }

@@ -1,4 +1,5 @@
-//! stage-own-edit-reminder (PreToolUse, Edit|Write).
+//! stage-own-edit-reminder (PreToolUse, Edit|Write; PostToolUse,
+//! Edit|Write|MultiEdit).
 //!
 //! Editing a file that already has uncommitted changes (another session's
 //! or tool's) leaves no way to commit only this edit later, unless a copy
@@ -21,6 +22,14 @@
 //! pass on the mark (2026-10-15: a copy left by a failed `stage` four days
 //! earlier let another session's first edit through, and its commit took
 //! the other session's lines along).
+//!
+//! After each Edit, Write or MultiEdit of a file with a mark (PostToolUse),
+//! the mark records a hash of the file as the edit left it. git-add-own-check
+//! trusts the mark only while the file still has that hash: a file changed
+//! after this session's last edit (from the shell, or by another session)
+//! may hold lines that are not this session's (2026-12-07: a mark days old
+//! let `git add` take another session's line, added after the edit, along
+//! with this session's rewrite of the file from a script).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -71,6 +80,36 @@ pub(crate) fn own_mark(input: &Input, hash: &str) -> PathBuf {
         .join(hash)
 }
 
+/// The path of `path` from its repository's top, when git tracks it. The
+/// keys of the file's mark and copy are made from it.
+pub(crate) fn tracked_rel(path: &Path) -> Option<String> {
+    let (dir, name) = (path.parent()?, path.file_name()?.to_string_lossy());
+    git(
+        dir,
+        &["ls-files", "--full-name", "--error-unmatch", "--", &name],
+    )
+    .filter(|rel| !rel.is_empty())
+}
+
+/// The sha1 of the file's bytes, as an own mark records it.
+pub(crate) fn content_hash(path: &Path) -> Option<String> {
+    fs::read(path)
+        .ok()
+        .map(|bytes| sha1_smol::Sha1::from(bytes).digest().to_string())
+}
+
+/// Whether the file at `path` is as this session's last Edit, Write or
+/// MultiEdit left it, by the hash its own mark recorded. A mark without a
+/// hash (written before the first edit finished, or by an older yhooky)
+/// does not match.
+pub(crate) fn as_last_edited(mark: &Path, path: &Path) -> bool {
+    let Ok(recorded) = fs::read_to_string(mark) else {
+        return false;
+    };
+    let recorded = recorded.trim();
+    !recorded.is_empty() && content_hash(path).as_deref() == Some(recorded)
+}
+
 /// Whether `rel` in the repository at `top` is as in HEAD.
 pub(crate) fn unchanged(top: &Path, rel: &str) -> bool {
     Command::new("git")
@@ -97,32 +136,60 @@ pub(crate) fn begin_copy(top: &Path, hash: &str) -> Option<PathBuf> {
     Some(store.join(hash))
 }
 
-pub fn run(input: &Input) -> Vec<Finding> {
-    let tool = input.tool();
-    if input.event() != "PreToolUse" || (tool != "Edit" && tool != "Write") {
-        return Vec::new();
-    }
+/// The file an Edit, Write or MultiEdit names, when it exists.
+fn edited_file(input: &Input) -> Option<PathBuf> {
     let path = input.text("tool_input.file_path");
     if path.is_empty() {
-        return Vec::new();
+        return None;
     }
     let path = PathBuf::from(windows_path(&path.replace('\\', "/")));
-    if !path.is_file() {
-        return Vec::new();
+    path.is_file().then_some(path)
+}
+
+/// After an edit of a file with an own mark, records in the mark the hash
+/// of the file as the edit left it.
+fn record_edit(input: &Input) {
+    // Without any mark in this session there is nothing to record, and no
+    // git to start.
+    if !own_mark(input, "").is_dir() {
+        return;
     }
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return Vec::new();
+    let Some(path) = edited_file(input) else {
+        return;
     };
-    let Some(top) = git(dir, &["rev-parse", "--show-toplevel"]) else {
-        return Vec::new();
+    let Some(rel) = tracked_rel(&path) else {
+        return;
     };
-    let name = name.to_string_lossy();
-    let rel = match git(
-        dir,
-        &["ls-files", "--full-name", "--error-unmatch", "--", &name],
-    ) {
-        Some(rel) if !rel.is_empty() => rel,
+    let mark = own_mark(input, &path_hash(&rel));
+    if !mark.is_file() {
+        return;
+    }
+    if let Some(hash) = content_hash(&path) {
+        let _ = fs::write(&mark, hash);
+    }
+}
+
+pub fn run(input: &Input) -> Vec<Finding> {
+    let tool = input.tool();
+    match input.event().as_str() {
+        "PostToolUse" if matches!(tool.as_str(), "Edit" | "Write" | "MultiEdit") => {
+            record_edit(input);
+            return Vec::new();
+        }
+        "PreToolUse" if tool == "Edit" || tool == "Write" => {}
         _ => return Vec::new(),
+    }
+    let Some(path) = edited_file(input) else {
+        return Vec::new();
+    };
+    let Some(top) = path
+        .parent()
+        .and_then(|dir| git(dir, &["rev-parse", "--show-toplevel"]))
+    else {
+        return Vec::new();
+    };
+    let Some(rel) = tracked_rel(&path) else {
+        return Vec::new();
     };
     let top = PathBuf::from(&top);
     let hash = path_hash(&rel);
