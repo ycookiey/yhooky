@@ -12,7 +12,9 @@
 //! `0.15.0`, hashes, `H264` and `P2P` are not IDs, nor is a word that is
 //! part of a path, anchor, file name or version (`#A1`, `A1.md`, `A1-2`).
 //! Words of that shape that are not option IDs (`UTF8`, `MP3`, `F5`, paper
-//! sizes before a word such as 用紙, ...) are skipped, and so are the words
+//! sizes before a word such as 用紙, a number of a research question such
+//! as `RQ2`, digits that a counter follows as in VC1つ and PC5列, ...) are
+//! skipped, and so are the words
 //! in `LABEL_UNDEFINED_GUARD_SKIP` (separated by commas or spaces).
 //!
 //! An ID counts as defined when, anywhere in the reply:
@@ -21,7 +23,17 @@
 //!   right after it in a list item;
 //! - it stands alone on a line, or starts a line in bold, as a heading for
 //!   the lines after it;
-//! - it stands in parentheses right after words it names (保存(A1));
+//! - it stands in parentheses right after words it names (保存(A1),
+//!   作った(V1、…)), or after a space when those words do not end in a
+//!   particle (幅 (S2), but not 推奨は (A1));
+//! - it starts a line without a marker, and a space and its name follow
+//!   (W2 チャンネルのことを書かない), not a use of it (A1 は外した);
+//! - it is one of a run of options, each an ID, a space and its name, in
+//!   parentheses or between slashes (A1 私が載せる / A2 主催が載せる);
+//! - words of four characters or more name it just before it, within
+//!   parentheses, alone or in a list ((ボタンの受け方 A1、連絡の場 C1));
+//! - it stands in bold together with its name (**N6 ページのカード**);
+//! - `=` right after it opens an explanation (C1 = 手元だけ);
 //! - it starts a line and a delimiter (`:` `(` `.` `)` `=` `-` `|`) comes
 //!   right after it;
 //! - it starts a table cell and text other than a particle follows it in
@@ -65,9 +77,19 @@ const SKIP: &[&str] = &[
 
 static WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9_]+").unwrap());
 static SHAPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Z]{1,3}[0-9]{1,2}$").unwrap());
-/// Words that number a day, a volume, a level and so on (DAY1, LV5).
+/// Words that number a day, a volume, a level, a research question and so
+/// on (DAY1, LV5, RQ2).
 static SKIP_NUMBERED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(DAY|VOL|FIG|SEC|LV|EP|NO)[0-9]+$").unwrap());
+    LazyLock::new(|| Regex::new(r"^(DAY|VOL|FIG|SEC|LV|EP|NO|RQ)[0-9]+$").unwrap());
+/// A counter right after the digits: the digits count something, and the
+/// letters before them are a word of their own (VC1つ, PC5列, VC2人分). A
+/// counter that goes on as another word (A1回答, V1本番, A1個別) is not one.
+static COUNTER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^(つ([^ぁ-ん]|[のをずに]|$)|人分|(個|件|人|名|列|行|枚|本|回|台|段|倍|秒|種類|か所|箇所|ヶ所)([^一-龠々]|$))",
+    )
+    .unwrap()
+});
 /// A paper size when a word about paper follows: right after it (A4判,
 /// A4 用紙) or a page count soon after (A4 で 2 ページ). Only the sizes
 /// common for paper (A3 to A5, B4, B5) are taken as paper; the others, such
@@ -110,6 +132,14 @@ static DELIMITER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[:：(（.)�
 /// A particle right after an ID: the item uses the ID rather than says it.
 static PARTICLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(で|を|に|が|と|も|へ|や|か|なら|より)").unwrap());
+/// Words that end in a particle, and so are no name for what follows.
+static ENDS_IN_PARTICLE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(は|が|を|に|で|と|も|の|へ|、)$").unwrap());
+/// What follows an ID that is used, where no list marker sets the ID off:
+/// the particles above, and は, の, から, まで (A1 は外した, A1 の形に).
+static USE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(で|を|に|が|と|も|へ|や|か|なら|より|は|の|から|まで)").unwrap()
+});
 /// A bare word in parentheses that says nothing about what the option is.
 static BARE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -167,9 +197,20 @@ fn ids<'a>(line: &'a str, skip: &[String]) -> Vec<(&'a str, usize, usize)> {
         if PAPER.is_match(word) && PAPER_WORD.is_match(&line[m.end()..]) {
             continue;
         }
+        if COUNTER.is_match(&line[m.end()..]) {
+            continue;
+        }
         found.push((word, m.start(), m.end()));
     }
     found
+}
+
+/// Whether `said`, the words after an ID and a space, name the ID: two
+/// characters or more that are not a use of the ID (A1 を使う, A1 の形)
+/// nor a bare word (推奨).
+fn named(said: &str) -> bool {
+    let said = said.trim();
+    said.chars().count() >= 2 && !USE.is_match(said) && !BARE.is_match(said)
 }
 
 /// Whether the ID at `start..end` of `line` says what it is. `until` is
@@ -197,25 +238,66 @@ fn defines(line: &str, start: usize, end: usize, until: usize) -> bool {
         if DELIMITER.is_match(after) {
             return true;
         }
+        // At the start of a line without a marker, set off by a space,
+        // with its name after it (W2 チャンネルのことを書かない).
+        if marker.is_empty() && rest.starts_with(char::is_whitespace) && named(after) {
+            return true;
+        }
     }
     if starts_table_cell(line, start, end) {
         return true;
     }
-    // A name for the words before it: 保存(A1).
-    let mut back = line[..start].chars().rev();
-    if back.next().is_some_and(|c| matches!(c, '(' | '（'))
-        && back.next().is_some_and(|c| !c.is_whitespace())
-        && line[end..].starts_with([')', '）'])
+    // A name for the words before it: 保存(A1), 幅 (S2), 作った(V1、…).
+    // After a space the words must not end in a particle: 推奨は (A1) uses
+    // the ID.
+    if let Some(words) = line[..start].strip_suffix(['(', '（'])
+        && line[end..].starts_with([')', '）', '、', ','])
     {
-        return true;
+        let name = words.trim_end();
+        let set_off = name.len() < words.len();
+        if !name.is_empty() && (!set_off || !ENDS_IN_PARTICLE.is_match(name)) {
+            return true;
+        }
+    }
+    let before = line[..start].trim_end();
+    // One of a run of options, each an ID, a space and its name:
+    // (A1 私が載せる / A2 主催が載せる).
+    if rest.starts_with(char::is_whitespace) && before.ends_with(['(', '（', '/', ':', '：']) {
+        let said = SENTENCE_END.split(after).next().unwrap_or("");
+        let close = said.find(['/', ')', '）']);
+        let said = close.map_or(said, |at| &said[..at]);
+        if (before.ends_with('/') || close.is_some()) && named(said) {
+            return true;
+        }
+    }
+    // Named by the words before it, within parentheses, alone or as one of
+    // a list: (読みの窓 P3), (ボタンの受け方 A1、連絡の場 C1).
+    if let Some(open) = line[..start].rfind(['(', '（'])
+        && !line[open..start].contains([')', '）'])
+        && (after.starts_with(['、', ',', ')', '）', '/']) || after.starts_with("など"))
+    {
+        let inside = line[open..start].trim_start_matches(['(', '（']);
+        let name = inside.rsplit(['、', ',', '/']).next().unwrap_or("").trim();
+        if name.chars().count() >= 4
+            && name.ends_with(char::is_alphanumeric)
+            && !name.ends_with('の')
+            && !SENTENCE_END.is_match(name)
+            && ids(name, &[]).is_empty()
+        {
+            return true;
+        }
     }
     if let Some(open) = after.chars().next()
-        && matches!(open, '(' | '（' | '「' | '『' | ':' | '：')
+        && matches!(open, '(' | '（' | '「' | '『' | ':' | '：' | '=' | '＝')
     {
         let body = &after[open.len_utf8()..];
         let body = match open {
             '(' | '（' => body.split([')', '）']).next().unwrap_or(""),
             '「' | '『' => body.split(['」', '』']).next().unwrap_or(""),
+            '=' | '＝' => {
+                let body = SENTENCE_END.split(body).next().unwrap_or("");
+                body.split([')', '）']).next().unwrap_or("")
+            }
             _ => SENTENCE_END.split(body).next().unwrap_or(""),
         };
         let body = body.trim();
@@ -231,6 +313,14 @@ fn defines(line: &str, start: usize, end: usize, until: usize) -> bool {
         if said.chars().count() >= 2 && !PARTICLE.is_match(said) && !BARE.is_match(said) {
             return true;
         }
+    }
+    // In bold together with its name (**N6 ページのカード**).
+    if line[..start].ends_with("**")
+        && rest.starts_with(char::is_whitespace)
+        && let Some(close) = after.find("**")
+        && named(&after[..close])
+    {
+        return true;
     }
     let tail = &line[end..until.max(end)];
     let tail = SENTENCE_END.split(tail).next().unwrap_or("");
@@ -513,6 +603,48 @@ mod tests {
             "a list"
         );
         assert_eq!(missing("A1・B2 で進める。"), ["A1", "B2"]);
+    }
+
+    #[test]
+    fn skips_digits_that_count_and_research_questions() {
+        assert!(missing("見出しVC1つ+名前ごと").is_empty());
+        assert!(missing("名鑑・PC5列を足した。").is_empty());
+        assert!(missing("VC2人分まで流す。").is_empty());
+        assert!(missing("RQ2 の問いを直す。").is_empty());
+        assert_eq!(missing("A1回答を待つ。"), ["A1"], "another word");
+        assert_eq!(missing("V1本番に出した。"), ["V1"], "another word");
+    }
+
+    #[test]
+    fn takes_options_named_in_a_run_as_definitions() {
+        assert!(missing("4つの案(R1 少し送ったら / R2 1画面送ったら)から選ぶ。").is_empty());
+        assert!(missing("方法(A: A1 私が載せる / A2 主催が載せる)は未定。").is_empty());
+        assert!(missing("お題は 07 タイムライン / P1 通しの練習 / B1 道具と手間。").is_empty());
+        assert!(missing("W2 チャンネルのことを書かない").is_empty());
+        assert!(missing("今の **N6 ページのカード** に近い。").is_empty());
+        assert_eq!(missing("(A1 / A2 のどちらか)で進める。"), ["A1", "A2"]);
+        assert_eq!(missing("T2・T3 は外した。"), ["T2", "T3"]);
+        assert_eq!(missing("K1 にした。"), ["K1"]);
+        assert_eq!(missing("BH1 の形に組み替えた。"), ["BH1"]);
+    }
+
+    #[test]
+    fn takes_names_before_an_id_in_parentheses_as_definitions() {
+        assert!(
+            missing("要る3点(ボタンの受け方 A1、連絡の場 C1、見える範囲 E3)が決まった。")
+                .is_empty()
+        );
+        assert!(missing("どの手(規則を短くする H7、書き直し H8 など)から測るか。").is_empty());
+        assert!(missing("対面のビルドの幅 (S2) を計測している。").is_empty());
+        assert!(missing("仕組みを作った(V1、コミット 0a1b2c3d)。").is_empty());
+        assert!(missing("公開はしない(前の答えの C1 = 手元だけ)。").is_empty());
+        assert_eq!(missing("用語集に足す(前の S1 の形)。"), ["S1"]);
+        assert_eq!(missing("まとめられる(前の C1 とまとめる)。"), ["C1"]);
+        assert_eq!(
+            missing("ほかの案(N1・N3・N5・N6・N7)と、切り替えを外す。"),
+            ["N6", "N7"],
+            "words of other meaning before it are no name"
+        );
     }
 
     #[test]
