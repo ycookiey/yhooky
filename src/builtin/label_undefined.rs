@@ -28,8 +28,8 @@
 //!   particle (幅 (S2), but not 推奨は (A1));
 //! - it starts a line without a marker, and a space and its name follow
 //!   (W2 チャンネルのことを書かない), not a use of it (A1 は外した);
-//! - it is one of a run of options, each an ID, a space and its name, in
-//!   parentheses or between slashes (A1 私が載せる / A2 主催が載せる);
+//! - it is one of a run of options, each an ID, a space and its name,
+//!   after `(`, `/` or `:` (A1 私が載せる / A2 主催が載せる);
 //! - words of four characters or more name it just before it, within
 //!   parentheses, alone or in a list ((ボタンの受け方 A1、連絡の場 C1));
 //! - it stands in bold together with its name (**N6 ページのカード**);
@@ -136,7 +136,7 @@ static PARTICLE: LazyLock<Regex> =
 static ENDS_IN_PARTICLE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(は|が|を|に|で|と|も|の|へ|、)$").unwrap());
 /// What follows an ID that is used, where no list marker sets the ID off:
-/// the particles above, and は, の, から, まで (A1 は外した, A1 の形に).
+/// the particles of `PARTICLE`, and は, の, から, まで (A1 は外した, A1 の形に).
 static USE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(で|を|に|が|と|も|へ|や|か|なら|より|は|の|から|まで)").unwrap()
 });

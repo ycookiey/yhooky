@@ -211,10 +211,10 @@ fn state_alone(top: &Path, full: &Path) -> Option<Tracked> {
 /// does not track or one outside a repository.
 ///
 /// Git is asked once for all the files of a repository (which it tracks,
-/// which differ from HEAD), not once for each file: started for each file,
-/// git took the hook past its time limit when the machine was busy (each
-/// start of a process waits its turn there). A file the one answer does
-/// not cover is asked about on its own.
+/// which differ from HEAD), not once for each file: one git process per
+/// file can take the hook past its time limit on a busy machine, where each
+/// start of a process waits its turn. A file the one answer does not cover
+/// is asked about on its own.
 fn states_of(files: &[PathBuf]) -> Vec<Option<Tracked>> {
     let mut tops = HashMap::new();
     let placed: Vec<Option<(PathBuf, Option<String>)>> = files

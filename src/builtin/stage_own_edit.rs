@@ -14,9 +14,9 @@
 //! after the file had changed, and copies were not kept (2026-10-11). The
 //! copy is where git-stage-own-edit keeps it:
 //! `<git-path stage-own-edit>/<sha1 of the repo-relative path>.<session id>`,
-//! or without the session id (the name every session shares: the one used
-//! before the copies were kept per session, and by a `begin` that knows no
-//! session). The session's own copy is looked for first.
+//! or without the session id (the name every session shares: used by a
+//! `begin` that knows no session, and by older versions of
+//! git-stage-own-edit). The session's own copy is looked for first.
 //!
 //! A copy stays behind
 //! when `stage` fails or the file is committed another way. A copy counts
@@ -92,9 +92,9 @@ pub(crate) fn own_mark(input: &Input, hash: &str) -> PathBuf {
 ///
 /// Read with `-z`: without it git prints a path that has a character
 /// outside ASCII in quotes with escapes (`"a/\346\227\245.md"`,
-/// `core.quotepath`), which names no file, so such a file counted as
-/// unchanged and was never stopped, and its key was not the one
-/// git-stage-own-edit makes.
+/// `core.quotepath`), which names no file, so such a file would count as
+/// unchanged, and its key would differ from the one git-stage-own-edit
+/// makes.
 pub(crate) fn tracked_rel(path: &Path) -> Option<String> {
     let (dir, name) = (path.parent()?, path.file_name()?.to_string_lossy());
     git(
@@ -142,7 +142,7 @@ pub(crate) fn as_last_edited(mark: &Path, path: &Path) -> bool {
 ///
 /// `--no-textconv`: with a text conversion set for the file (Git for
 /// Windows sets one for PDF and Word files), `--quiet` compares the
-/// converted text, and a file written again with the same text counted as
+/// converted text, and a file written again with the same text would count as
 /// unchanged.
 pub(crate) fn unchanged(top: &Path, rel: &str) -> bool {
     Command::new("git")

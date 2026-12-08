@@ -138,8 +138,8 @@ pub fn findings(input: &Input, rules: &Rules) -> Vec<Finding> {
 /// How long a hook's checks may take before the answer is given without
 /// those still running: `YHOOKY_TIME_LIMIT_MS`, else 7 s. None (`0`) sets
 /// no limit. Claude Code stops a hook at its own limit (10 s in the
-/// settings yhooky is set up with) and then uses nothing of its answer, so
-/// the limit here has to end sooner, with room for a slow start.
+/// README's sample settings, 15 s for Stop) and then uses nothing of its
+/// answer, so the limit here has to end sooner, with room for a slow start.
 pub fn time_limit() -> Option<Duration> {
     let millis = std::env::var("YHOOKY_TIME_LIMIT_MS")
         .ok()
@@ -160,14 +160,14 @@ type Job = Box<dyn FnOnce() -> Vec<Finding> + Send>;
 /// What `jobs` find within `limit`, in their order.
 ///
 /// The jobs run one after another on one thread, as without a limit. When
-/// one takes longer than `patience`, it is left running and a second
+/// one takes longer than `patience`, it is left running and a new
 /// thread goes on from the next job; what the slow one finds by `limit` is
 /// placed in its order, else its name is returned. One slow check thus
 /// costs its own findings, not those of the others.
 ///
 /// One thread for all the jobs, not one for each: on a machine whose
-/// processors are all in use, each start of a thread waits its turn, and
-/// a thread for each job made every hook several times slower there.
+/// processors are all in use, each start of a thread waits its turn, so
+/// a thread for each job is several times slower there.
 fn within(jobs: Vec<(String, Job)>, limit: Duration, patience: Duration) -> Found {
     let start = Instant::now();
     let left = || limit.saturating_sub(start.elapsed());
@@ -178,7 +178,7 @@ fn within(jobs: Vec<(String, Job)>, limit: Duration, patience: Duration) -> Foun
     let jobs = Arc::new(jobs);
     let (sender, receiver) = mpsc::channel::<(usize, Vec<Finding>)>();
     // Starts a thread on the jobs from `from` on, each taken by one thread
-    // only; the thread ends after the job it is at once told to leave.
+    // only; once told to leave, the thread ends after its current job.
     let work = |from: usize| {
         let leave = Arc::new(AtomicBool::new(false));
         let (jobs, sender, told) = (Arc::clone(&jobs), sender.clone(), Arc::clone(&leave));
@@ -247,8 +247,8 @@ pub const DATA_RULES: &str = "rules";
 /// [`findings`] within `limit`: the data rules, as one check named
 /// [`DATA_RULES`], then each built-in check (see `within`).
 pub fn findings_within(input: &Arc<Input>, rules: &Arc<Rules>, limit: Duration) -> Found {
-    // A check that starts git a few times takes about a second on a busy
-    // machine; the others take a few milliseconds.
+    // Well above what a check that starts git a few times needs; the others
+    // take milliseconds.
     const PATIENCE: Duration = Duration::from_secs(2);
     let mut jobs: Vec<(String, Job)> = Vec::new();
     {

@@ -471,7 +471,6 @@ mod tests {
         assert!(!found(
             r#"{"tool_input":{"text":"English","file_path":"C:\\r\\src\\a.tsx"}}"#
         ));
-        // A missing field reads as empty: `none` holds, `all` does not.
         assert!(found(r#"{"tool_input":{"text":"日本語"}}"#));
         r.also = vec![also(&["tool_input.file_path"], &["[.]tsx$"], &[], &[])];
         let input = Input::parse(r#"{"tool_input":{"text":"日本語"}}"#).unwrap();
