@@ -8,8 +8,13 @@
 //! - text typed into a page or sent as a message (form_input and computer
 //!   of claude-in-chrome, beeper's send_message),
 //! - text written with Write or Edit into a README or an HTML file of a
-//!   public repository (src/public_repo.rs). Documents for agents (docs,
-//!   CLAUDE.md, skill definitions) are left out, and
+//!   public repository (src/public_repo.rs),
+//! - text written with Write or Edit into a document an agent reads
+//!   (`for_agents`: CLAUDE.md, AGENTS.md, SKILL.md, a `.md` or `.toml`
+//!   file under a `.claude` folder, and any file under a folder named in
+//!   `$YHOOKY_AGENT_DOC_DIRS`), public or not. An agent takes up the words
+//!   of what it reads in what it writes, so these words reach the text that
+//!   goes out later, and
 //! - the title and body of a PR or a release that gh creates or edits in a
 //!   public repository: the title, body and notes given in the command
 //!   (inline or in a heredoc), and the files it names with `--body-file`,
@@ -145,6 +150,42 @@ fn for_people(path: &str) -> bool {
     name.starts_with("readme") || name.ends_with(".html") || name.ends_with(".htm")
 }
 
+/// The folders named in `$YHOOKY_AGENT_DOC_DIRS` (separated as PATH is:
+/// `;` on Windows), as lowercase paths with `/` and a trailing `/`.
+fn agent_doc_dirs() -> Vec<String> {
+    let Some(value) = std::env::var_os("YHOOKY_AGENT_DOC_DIRS") else {
+        return Vec::new();
+    };
+    std::env::split_paths(&value)
+        .map(|dir| dir.to_string_lossy().trim().to_string())
+        .filter(|dir| !dir.is_empty())
+        .map(|dir| {
+            let dir = super::avoid_words::expand(&dir);
+            let dir = dir.to_string_lossy().replace('\\', "/").to_lowercase();
+            format!("{}/", dir.trim_end_matches('/'))
+        })
+        .collect()
+}
+
+/// Whether a file is a document an agent reads: CLAUDE.md, AGENTS.md or
+/// SKILL.md, a `.md` or `.toml` file under a `.claude` folder (docs, skills,
+/// agents, hook rules), or a file under one of `dirs`.
+fn for_agents(path: &str, dirs: &[String]) -> bool {
+    let path = windows_path(&path.replace('\\', "/"))
+        .replace('\\', "/")
+        .to_lowercase();
+    let name = path.rsplit('/').next().unwrap_or("");
+    if matches!(name, "claude.md" | "agents.md" | "skill.md") {
+        return true;
+    }
+    if (name.ends_with(".md") || name.ends_with(".toml"))
+        && (path.contains("/.claude/") || path.starts_with(".claude/"))
+    {
+        return true;
+    }
+    dirs.iter().any(|dir| path.starts_with(dir.as_str()))
+}
+
 fn dictionary_dir() -> Option<PathBuf> {
     match std::env::var("YHOOKY_UNIDIC_DIR") {
         Ok(dir) if !dir.is_empty() => Some(PathBuf::from(windows_path(&dir))),
@@ -227,6 +268,9 @@ pub(super) struct Outgoing {
     pub(super) text: String,
     /// Whether the call may send or publish it, past revising.
     pub(super) sends: bool,
+    /// Whether it is a document an agent reads (`for_agents`) rather than
+    /// text for people.
+    pub(super) for_agents: bool,
 }
 
 /// The text to look at, if this call writes Japanese for other people.
@@ -238,6 +282,7 @@ pub(super) fn outgoing_text(input: &Input) -> Option<Outgoing> {
         return Some(Outgoing {
             text: input.first_text(&fields),
             sends: SENDING_TOOL.is_match(&tool),
+            for_agents: false,
         });
     }
     if tool == "Bash" || tool == "PowerShell" {
@@ -257,13 +302,15 @@ pub(super) fn outgoing_text(input: &Input) -> Option<Outgoing> {
         return Some(Outgoing {
             text: prose("body.md", &text),
             sends: true,
+            for_agents: false,
         });
     }
     if tool != "Write" && tool != "Edit" {
         return None;
     }
     let path = input.text("tool_input.file_path");
-    if !for_people(&path) {
+    let agents = for_agents(&path, &agent_doc_dirs());
+    if !agents && !for_people(&path) {
         return None;
     }
     let text = match tool.as_str() {
@@ -274,17 +321,32 @@ pub(super) fn outgoing_text(input: &Input) -> Option<Outgoing> {
         return None;
     }
     // Looked up only now: it may run `gh`.
-    if !crate::public_repo::is_public(Path::new(&windows_path(&path.replace('\\', "/")))) {
+    if !agents && !crate::public_repo::is_public(Path::new(&windows_path(&path.replace('\\', "/"))))
+    {
         return None;
     }
     Some(Outgoing {
         text: prose(&path, &text),
         sends: false,
+        for_agents: agents,
     })
 }
 
+/// Where the text is, as a note names it.
+fn place(for_agents: bool) -> &'static str {
+    if for_agents {
+        "agent が読む文書(CLAUDE.md・docs・skill・hook の文)"
+    } else {
+        "外部向けの日本語の文"
+    }
+}
+
+/// Why the words of a document an agent reads matter; said once, after
+/// the notes.
+const AGENT_WHY: &str = "読んだ agent は、文書の語を自分の出力に使う。外部向けの文に使ってほしい語で書く。規則の例として挙げた語は残してよい。";
+
 /// The note on native verbs, if any are found.
-fn verb_note(text: &str) -> Option<String> {
+fn verb_note(text: &str, for_agents: bool) -> Option<String> {
     let mut words = analyze(text)?;
     if words.is_empty() {
         return None;
@@ -301,21 +363,23 @@ fn verb_note(text: &str) -> Option<String> {
         Some(path) => format!("規則1(具体的な語を選ぶ)とは別の観点({path} の規則19)。"),
         None => "具体的な語を選ぶこととは別の観点。".to_string(),
     };
+    let place = place(for_agents);
     Some(format!(
-        "外部向けの日本語の文に、熟語でない動詞(和語)がある: {}{rest}。熟語で表現するほうが伝わるかを再検討する。置き換えは任意。{axis}",
+        "{place}に、熟語でない動詞(和語)がある: {}{rest}。熟語で表現するほうが伝わるかを再検討する。置き換えは任意。{axis}",
         words.join("・")
     ))
 }
 
 /// The note on phrases, if any are found.
-fn phrase_note(text: &str) -> Option<String> {
+fn phrase_note(text: &str, for_agents: bool) -> Option<String> {
     let found = phrases::notes(text);
     if found.is_empty() {
         return None;
     }
     let lines: String = found.iter().map(|line| format!("\n- {line}")).collect();
+    let place = place(for_agents);
     Some(format!(
-        "外部向けの日本語の文に、見直す表現がある。修正するかは文脈で判断する。{lines}"
+        "{place}に、見直す表現がある。修正するかは文脈で判断する。{lines}"
     ))
 }
 
@@ -323,20 +387,28 @@ pub fn run(input: &Input) -> Vec<Finding> {
     if input.event() != "PreToolUse" {
         return Vec::new();
     }
-    let Some(Outgoing { text, sends }) = outgoing_text(input) else {
+    let Some(Outgoing {
+        text,
+        sends,
+        for_agents,
+    }) = outgoing_text(input)
+    else {
         return Vec::new();
     };
     if !JAPANESE.is_match(&text) {
         return Vec::new();
     }
-    let notes: Vec<String> = [verb_note(&text), phrase_note(&text)]
+    let notes: Vec<String> = [verb_note(&text, for_agents), phrase_note(&text, for_agents)]
         .into_iter()
         .flatten()
         .collect();
     if notes.is_empty() {
         return Vec::new();
     }
-    let note = notes.join("\n");
+    let mut note = notes.join("\n");
+    if for_agents {
+        note = format!("{note}\n{AGENT_WHY}");
+    }
     let stop = sends && first_time(&input.text("session_id"), &text);
     let finding = if stop {
         Finding::new(
@@ -417,6 +489,53 @@ mod tests {
         ] {
             assert!(!for_people(path), "{path}");
         }
+    }
+
+    #[test]
+    fn chooses_documents_for_agents() {
+        let dirs = vec!["c:/work/dotfiles/claude/".to_string()];
+        for path in [
+            "CLAUDE.md",
+            "C:\\Main\\x\\AGENTS.md",
+            "/c/x/skills/y/SKILL.md",
+            "C:\\Users\\u\\.claude\\docs\\git.md",
+            "/c/repo/.claude/hooks/rules/life.toml",
+            ".claude/agents/a.md",
+            "C:\\Work\\dotfiles\\claude\\docs\\bash.md",
+            "/c/work/dotfiles/claude/hooks/rules/common.toml",
+        ] {
+            assert!(for_agents(path, &dirs), "{path}");
+        }
+        for path in [
+            "README.md",
+            "C:\\Users\\u\\.claude\\settings.json",
+            "C:\\Work\\dotfiles\\claude-old\\x.md",
+            "C:\\Work\\dotfiles\\README.md",
+            "src/main.rs",
+        ] {
+            assert!(!for_agents(path, &dirs), "{path}");
+        }
+    }
+
+    #[test]
+    fn notes_a_document_for_agents_as_one() {
+        let raw = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Edit",
+            "session_id": "s",
+            "tool_input": {
+                "file_path": "C:\\Users\\u\\.claude\\docs\\x.md",
+                "new_string": "結論から言うと、動く。",
+            },
+        });
+        let found = run(&Input::parse(&raw.to_string()).unwrap());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(matches!(found[0].kind, Kind::Context));
+        assert!(
+            found[0].message.contains("agent が読む文書"),
+            "{}",
+            found[0].message
+        );
     }
 
     #[test]

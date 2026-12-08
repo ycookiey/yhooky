@@ -4,7 +4,8 @@
 //! use, with what to say instead and the table's note. It looks at the same calls and the same
 //! parts of them as wago-verb-reminder: text typed into a page or sent as a
 //! message, a README or an HTML file of a public repository written with
-//! Write or Edit, and the title and body of a PR or a release that gh
+//! Write or Edit, a document an agent reads (CLAUDE.md, docs, skills, hook
+//! rules), and the title and body of a PR or a release that gh
 //! creates or edits in a public repository. As there, a call that may send
 //! or publish is stopped once per session and text (the same call sent
 //! again goes through), and the others only get the note. Which were
@@ -124,7 +125,7 @@ pub fn find<'a>(text: &str, entries: &'a [Entry]) -> Vec<&'a Entry> {
 }
 
 /// `~` and `~/...` as the home folder; other paths as Windows writes them.
-fn expand(path: &str) -> PathBuf {
+pub(super) fn expand(path: &str) -> PathBuf {
     let path = path.trim();
     if let Some(rest) = path.strip_prefix('~')
         && (rest.is_empty() || rest.starts_with(['/', '\\']))
@@ -159,7 +160,7 @@ fn load(path: &Path) -> Vec<Entry> {
 }
 
 /// The message for the entries found.
-fn message(found: &[&Entry], table: &Path) -> String {
+fn message(found: &[&Entry], table: &Path, for_agents: bool) -> String {
     let lines: String = found
         .iter()
         .take(LIMIT)
@@ -183,6 +184,12 @@ fn message(found: &[&Entry], table: &Path) -> String {
     } else {
         String::new()
     };
+    if for_agents {
+        return format!(
+            "agent が読む文書(CLAUDE.md・docs・skill・hook の文)に、外部向けの文で使用しないと定めた語がある({})。読んだ agent は、文書の語を自分の出力に使うので、代替の表現で書き直す。規則の例として挙げた語は残してよい。{lines}{rest}",
+            table.display()
+        );
+    }
     format!(
         "外部向けの文に、使用しないと定めた語がある({})。代替の表現で書き直す。{lines}{rest}",
         table.display()
@@ -199,14 +206,19 @@ fn check(input: &Input, table: &Path) -> Vec<Finding> {
     if entries.is_empty() {
         return Vec::new();
     }
-    let Some(Outgoing { text, sends }) = outgoing_text(input) else {
+    let Some(Outgoing {
+        text,
+        sends,
+        for_agents,
+    }) = outgoing_text(input)
+    else {
         return Vec::new();
     };
     let found = find(&text, &entries);
     if found.is_empty() {
         return Vec::new();
     }
-    let note = message(&found, table);
+    let note = message(&found, table, for_agents);
     let dir = crate::once::state_dir("AVOID_WORDS_STATE_DIR", "claude-avoid-words");
     let key = format!("{}\n{text}", input.text("session_id"));
     if sends && crate::once::first_time(&dir, &key) {
