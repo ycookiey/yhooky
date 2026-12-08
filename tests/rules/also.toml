@@ -1,0 +1,25 @@
+# A sample rule for `also` (cases in tests/rules/tests/also.toml): the note is
+# for text written to a file, but not when the file is a Markdown document or
+# lies in a scratch folder.
+[[rule]]
+id = "sample-also"
+event = "PreToolUse"
+tools = '^(Edit|Write)$'
+fields = ["tool_input.new_string", "tool_input.content"]
+all = ['TODO']
+also = [
+  { fields = ["tool_input.file_path"], transform = ["slashes"], none = ['(^|/)scratchpad/', '[.]md$'] },
+]
+action = "context"
+message = '''見本の規則に当たった。'''
+
+# The same with `all`: only for files of one kind.
+[[rule]]
+id = "sample-also-all"
+event = "PreToolUse"
+tools = '^(Edit|Write)$'
+fields = ["tool_input.new_string", "tool_input.content"]
+all = ['TODO']
+also = [{ fields = ["tool_input.file_path"], all = ['[.]tsx$'] }]
+action = "context"
+message = '''見本の規則に当たった。'''

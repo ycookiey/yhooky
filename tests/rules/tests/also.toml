@@ -1,0 +1,44 @@
+# `also` adds conditions on other fields than the rule's own.
+
+[[case]]
+name = "text-matches-and-path-allowed"
+rule = "sample-also"
+expect = "context"
+contains = "見本の規則に当たった"
+input = { tool_name = "Write", tool_input = { file_path = 'C:\r\src\a.py', content = "x = 1  # TODO" } }
+
+[[case]]
+name = "path-in-a-scratch-folder"
+rule = "sample-also"
+expect = "quiet"
+input = { tool_name = "Write", tool_input = { file_path = 'C:\r\scratchpad\a.py', content = "x = 1  # TODO" } }
+
+[[case]]
+name = "path-of-a-markdown-document"
+rule = "sample-also"
+expect = "quiet"
+input = { tool_name = "Edit", tool_input = { file_path = "docs/plan.md", old_string = "a", new_string = "TODO: b" } }
+
+[[case]]
+name = "text-does-not-match"
+rule = "sample-also"
+expect = "quiet"
+input = { tool_name = "Write", tool_input = { file_path = 'C:\r\src\a.py', content = "x = 1" } }
+
+[[case]]
+name = "all-needs-the-field"
+rule = "sample-also-all"
+expect = "context"
+input = { tool_name = "Write", tool_input = { file_path = "src/a.tsx", content = "// TODO" } }
+
+[[case]]
+name = "all-other-kind-of-file"
+rule = "sample-also-all"
+expect = "quiet"
+input = { tool_name = "Write", tool_input = { file_path = "src/a.ts", content = "// TODO" } }
+
+[[case]]
+name = "all-without-the-field"
+rule = "sample-also-all"
+expect = "quiet"
+input = { tool_name = "Write", tool_input = { content = "// TODO" } }

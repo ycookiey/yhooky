@@ -49,6 +49,9 @@ pub struct RuleDef {
     /// Fields that must have these values, compared as `jq -r` prints them.
     #[serde(default)]
     pub equals: BTreeMap<String, String>,
+    /// Further conditions, each on fields of its own; all must hold.
+    #[serde(default)]
+    pub also: Vec<AlsoDef>,
     /// Folders the command must work in (repo::dir, `git -C` first).
     #[serde(default)]
     pub repo_dir_in: Vec<String>,
@@ -68,6 +71,26 @@ pub struct RuleDef {
     pub message: String,
     /// Of the rules sharing a group, only the first that matches counts.
     pub group: Option<String>,
+}
+
+/// A condition on other fields than the rule's own `fields`: a rule that
+/// reads the text written to a file can also look at the file's path.
+/// A field that is missing reads as empty, so `none` holds and a pattern in
+/// `all` does not.
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct AlsoDef {
+    /// The fields to read, as dotted paths; the first that is not empty.
+    pub fields: Vec<String>,
+    /// As the rule's `transform`.
+    #[serde(default)]
+    pub transform: Vec<String>,
+    /// Patterns that must each match some line.
+    #[serde(default)]
+    pub all: Vec<String>,
+    /// Patterns none of which may match any line.
+    #[serde(default)]
+    pub none: Vec<String>,
 }
 
 #[derive(Default)]
@@ -167,17 +190,30 @@ fn check(rule: &RuleDef) -> Result<(), String> {
         .chain(&rule.all)
         .chain(&rule.none)
         .chain(rule.repo_remote.iter())
+        .chain(rule.also.iter().flat_map(|a| a.all.iter().chain(&a.none)))
     {
         Regex::new(pattern).map_err(|e| e.to_string())?;
     }
     kind(&rule.action).ok_or_else(|| format!("unknown action {}", rule.action))?;
-    for t in &rule.transform {
+    for t in rule
+        .transform
+        .iter()
+        .chain(rule.also.iter().flat_map(|a| &a.transform))
+    {
         if t != "slashes" && t != "squeeze-slashes" {
             return Err(format!("unknown transform {t}"));
         }
     }
     if rule.fields.is_empty() {
         return Err("no fields".into());
+    }
+    for also in &rule.also {
+        if also.fields.is_empty() {
+            return Err("also: no fields".into());
+        }
+        if also.all.is_empty() && also.none.is_empty() {
+            return Err("also: no patterns (all or none)".into());
+        }
     }
     if let Some(per) = &rule.once_per {
         if per != "value" && per != "session" {
@@ -239,6 +275,24 @@ fn is_match(pattern: &str, text: &str) -> bool {
     Regex::new(pattern).is_ok_and(|re| any_line(&re, text))
 }
 
+/// The first of `fields` that is not empty, after the changes in `transform`.
+fn read(input: &Input, fields: &[String], transform: &[String]) -> String {
+    let mut text = input.first_text(fields);
+    for t in transform {
+        text = match t.as_str() {
+            "slashes" => text.replace('\\', "/"),
+            _ => squeeze_slashes(&text),
+        };
+    }
+    text
+}
+
+/// Whether each pattern of `all` matches some line of `text` and none of
+/// `none` matches any.
+fn holds(all: &[String], none: &[String], text: &str) -> bool {
+    all.iter().all(|p| is_match(p, text)) && !none.iter().any(|p| is_match(p, text))
+}
+
 fn evaluate(rule: &RuleDef, input: &Input, repo: &Repo) -> Option<Finding> {
     if let Some(tools) = &rule.tools
         && !Regex::new(tools).is_ok_and(|re| re.is_match(&input.tool()))
@@ -250,16 +304,15 @@ fn evaluate(rule: &RuleDef, input: &Input, repo: &Repo) -> Option<Finding> {
             return None;
         }
     }
-    let mut text = input.first_text(&rule.fields);
-    for t in &rule.transform {
-        text = match t.as_str() {
-            "slashes" => text.replace('\\', "/"),
-            _ => squeeze_slashes(&text),
-        };
-    }
-    if !rule.all.iter().all(|p| is_match(p, &text)) || rule.none.iter().any(|p| is_match(p, &text))
-    {
+    let text = read(input, &rule.fields, &rule.transform);
+    if !holds(&rule.all, &rule.none, &text) {
         return None;
+    }
+    for also in &rule.also {
+        let other = read(input, &also.fields, &also.transform);
+        if !holds(&also.all, &also.none, &other) {
+            return None;
+        }
     }
     let from_env = rule
         .repo_dir_in_env
@@ -339,6 +392,7 @@ mod tests {
             all: vec![],
             none: vec![],
             equals: BTreeMap::new(),
+            also: vec![],
             repo_dir_in: vec![],
             repo_dir_in_env: None,
             repo_remote: None,
@@ -356,5 +410,71 @@ mod tests {
         assert!(check(&rule("deny-once", Some("session"))).is_ok());
         assert!(check(&rule("deny-once", Some("turn"))).is_err());
         assert!(check(&rule("context", Some("session"))).is_err());
+    }
+
+    fn also(fields: &[&str], all: &[&str], none: &[&str], transform: &[&str]) -> AlsoDef {
+        let strings = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+        AlsoDef {
+            fields: strings(fields),
+            transform: strings(transform),
+            all: strings(all),
+            none: strings(none),
+        }
+    }
+
+    #[test]
+    fn also_is_checked() {
+        let with = |a: AlsoDef| {
+            let mut r = rule("context", None);
+            r.also = vec![a];
+            check(&r)
+        };
+        assert!(
+            with(also(
+                &["tool_input.file_path"],
+                &[],
+                &["[.]md$"],
+                &["slashes"]
+            ))
+            .is_ok()
+        );
+        assert!(with(also(&[], &[], &["[.]md$"], &[])).is_err());
+        assert!(with(also(&["tool_input.file_path"], &[], &[], &[])).is_err());
+        assert!(with(also(&["tool_input.file_path"], &["("], &[], &[])).is_err());
+        assert!(with(also(&["tool_input.file_path"], &["x"], &[], &["upper"])).is_err());
+    }
+
+    #[test]
+    fn also_reads_other_fields() {
+        let mut r = rule("context", None);
+        r.all = vec!["日本語".into()];
+        r.also = vec![also(
+            &["tool_input.file_path"],
+            &[],
+            &["/scratchpad/", "[.]md$"],
+            &["slashes"],
+        )];
+        let found = |json: &str| {
+            let input = Input::parse(json).unwrap();
+            evaluate(&r, &input, &Repo::default()).is_some()
+        };
+        assert!(found(
+            r#"{"tool_input":{"text":"日本語","file_path":"C:\\r\\src\\a.tsx"}}"#
+        ));
+        assert!(!found(
+            r#"{"tool_input":{"text":"日本語","file_path":"C:\\r\\scratchpad\\a.py"}}"#
+        ));
+        assert!(!found(
+            r#"{"tool_input":{"text":"日本語","file_path":"C:\\r\\docs\\a.md"}}"#
+        ));
+        // The rule's own patterns still decide first.
+        assert!(!found(
+            r#"{"tool_input":{"text":"English","file_path":"C:\\r\\src\\a.tsx"}}"#
+        ));
+        // A missing field reads as empty: `none` holds, `all` does not.
+        assert!(found(r#"{"tool_input":{"text":"日本語"}}"#));
+        r.also = vec![also(&["tool_input.file_path"], &["[.]tsx$"], &[], &[])];
+        let input = Input::parse(r#"{"tool_input":{"text":"日本語"}}"#).unwrap();
+        assert!(evaluate(&r, &input, &Repo::default()).is_none());
     }
 }
