@@ -4,8 +4,8 @@
 //! use, with what to say instead and the table's note. It looks at the same calls and the same
 //! parts of them as wago-verb-reminder: text typed into a page or sent as a
 //! message, a README or an HTML file of a public repository written with
-//! Write or Edit, a document an agent reads (CLAUDE.md, docs, skills, hook
-//! rules), and the title and body of a PR or a release that gh
+//! Write or Edit, a document an agent reads (`for_agents` in wago.rs), and
+//! the title and body of a PR or a release that gh
 //! creates or edits in a public repository. As there, a call that may send
 //! or publish is stopped once per session and text (the same call sent
 //! again goes through), and the others only get the note. Which were
@@ -186,7 +186,7 @@ fn message(found: &[&Entry], table: &Path, for_agents: bool) -> String {
     };
     if for_agents {
         return format!(
-            "agent が読む文書(CLAUDE.md・docs・skill・hook の文)に、外部向けの文で使用しないと定めた語がある({})。読んだ agent は、文書の語を自分の出力に使うので、代替の表現で書き直す。規則の例として挙げた語は残してよい。{lines}{rest}",
+            "agent が読む文書(CLAUDE.md・SKILL.md・.claude の下の文書など)に、外部向けの文で使用しないと定めた語がある({})。読んだ agent は、文書の語を自分の出力に使うので、代替の表現で書き直す。規則の例として挙げた語は残してよい。{lines}{rest}",
             table.display()
         );
     }

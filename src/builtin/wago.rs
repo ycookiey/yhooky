@@ -335,7 +335,7 @@ pub(super) fn outgoing_text(input: &Input) -> Option<Outgoing> {
 /// Where the text is, as a note names it.
 fn place(for_agents: bool) -> &'static str {
     if for_agents {
-        "agent が読む文書(CLAUDE.md・docs・skill・hook の文)"
+        "agent が読む文書(CLAUDE.md・SKILL.md・.claude の下の文書など)"
     } else {
         "外部向けの日本語の文"
     }
@@ -496,10 +496,10 @@ mod tests {
         let dirs = vec!["c:/work/dotfiles/claude/".to_string()];
         for path in [
             "CLAUDE.md",
-            "C:\\Main\\x\\AGENTS.md",
+            "C:\\work\\x\\AGENTS.md",
             "/c/x/skills/y/SKILL.md",
             "C:\\Users\\u\\.claude\\docs\\git.md",
-            "/c/repo/.claude/hooks/rules/life.toml",
+            "/c/repo/.claude/hooks/rules/project.toml",
             ".claude/agents/a.md",
             "C:\\Work\\dotfiles\\claude\\docs\\bash.md",
             "/c/work/dotfiles/claude/hooks/rules/common.toml",
