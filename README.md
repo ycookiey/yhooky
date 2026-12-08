@@ -44,6 +44,10 @@ Register yhooky once per event under `hooks` in `settings.json`. With `args`, it
 }
 ```
 
+### Time limit
+
+Claude Code stops a hook at its `timeout` and then uses nothing of its answer. So that one slow check does not cost the answers of the others, yhooky answers within 7 seconds at the latest, with what the checks have found by then (`YHOOKY_TIME_LIMIT_MS` sets another limit, in milliseconds; `0` sets none). The checks run one after another; one that takes more than 2 seconds (a third of the limit, when that is less) is left running while the next ones start. A check that did not finish stops nothing that time; it is named in a note added to the answer (not for Stop and SubagentStop, where a note would keep Claude from stopping) and in `~/.claude/logs/yhooky.log`. Keep the `timeout` in `settings.json` a few seconds longer than the limit.
+
 ### Pointers to your documents
 
 Some built-in checks name a document for details in their messages (`bash.md`, `git.md`, `public-repo.md`, `external-japanese.md`). These documents do not ship with yhooky: they are the user's own notes, and a message may point into them down to a section title or a rule number. The author's notes are at <https://github.com/ycookiey/dotfiles/tree/main/claude/docs>.

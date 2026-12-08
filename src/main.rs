@@ -18,11 +18,12 @@ use std::io::Read;
 use std::panic;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use yhooky::input::Input;
 use yhooky::output::{Kind, answer, name_refusals};
 use yhooky::rules::Rules;
-use yhooky::{builtin, findings, log, rule_dirs};
+use yhooky::{builtin, findings, findings_within, log, rule_dirs, time_limit, unfinished_note};
 
 fn read_input() -> Option<Input> {
     let mut raw = String::new();
@@ -39,7 +40,26 @@ fn hook() {
     for problem in &rules.problems {
         log(problem);
     }
-    let mut found = findings(&input, &rules);
+    // A check left running when the time is up must not hold the answer.
+    yhooky::handles::keep_from_children();
+    let (input, rules) = (Arc::new(input), Arc::new(rules));
+    let mut found = match time_limit() {
+        Some(limit) => {
+            let within = findings_within(&input, &rules, limit);
+            let mut found = within.findings;
+            if !within.unfinished.is_empty() {
+                log(&format!(
+                    "not finished within {} ms ({}): {}",
+                    limit.as_millis(),
+                    input.event(),
+                    within.unfinished.join(", ")
+                ));
+                found.extend(unfinished_note(&input.event(), &within.unfinished, limit));
+            }
+            found
+        }
+        None => findings(&input, &rules),
+    };
     if found.iter().any(|f| f.kind != Kind::Context) {
         let dir = yhooky::once::state_dir(
             "YHOOKY_REFUSAL_NOTE_STATE_DIR",
@@ -48,8 +68,9 @@ fn hook() {
         let first = yhooky::once::first_time(&dir, &input.text("session_id"));
         name_refusals(&mut found, first);
     }
-    // Printed only once every rule has run, so a failure cannot leave half
-    // an answer.
+    // Printed only once every rule has run or the time is up, so a failure
+    // cannot leave half an answer. A check still running ends with the
+    // process.
     if let Some(out) = answer(&input.event(), &found) {
         yhooky::outln!("{out}");
     }

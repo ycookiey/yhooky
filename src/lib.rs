@@ -8,13 +8,17 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod builtin;
 pub mod cases;
 pub mod docs;
 pub mod explorer;
+pub mod handles;
 pub mod input;
 pub mod once;
 pub mod output;
@@ -131,10 +135,290 @@ pub fn findings(input: &Input, rules: &Rules) -> Vec<Finding> {
     found
 }
 
+/// How long a hook's checks may take before the answer is given without
+/// those still running: `YHOOKY_TIME_LIMIT_MS`, else 7 s. None (`0`) sets
+/// no limit. Claude Code stops a hook at its own limit (10 s in the
+/// settings yhooky is set up with) and then uses nothing of its answer, so
+/// the limit here has to end sooner, with room for a slow start.
+pub fn time_limit() -> Option<Duration> {
+    let millis = std::env::var("YHOOKY_TIME_LIMIT_MS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(7000);
+    (millis > 0).then(|| Duration::from_millis(millis))
+}
+
+/// What the checks found, and the checks still running when the time was
+/// up.
+pub struct Found {
+    pub findings: Vec<Finding>,
+    pub unfinished: Vec<String>,
+}
+
+type Job = Box<dyn FnOnce() -> Vec<Finding> + Send>;
+
+/// What `jobs` find within `limit`, in their order.
+///
+/// The jobs run one after another on one thread, as without a limit. When
+/// one takes longer than `patience`, it is left running and a second
+/// thread goes on from the next job; what the slow one finds by `limit` is
+/// placed in its order, else its name is returned. One slow check thus
+/// costs its own findings, not those of the others.
+///
+/// One thread for all the jobs, not one for each: on a machine whose
+/// processors are all in use, each start of a thread waits its turn, and
+/// a thread for each job made every hook several times slower there.
+fn within(jobs: Vec<(String, Job)>, limit: Duration, patience: Duration) -> Found {
+    let start = Instant::now();
+    let left = || limit.saturating_sub(start.elapsed());
+    let (names, jobs): (Vec<String>, Vec<Mutex<Option<Job>>>) = jobs
+        .into_iter()
+        .map(|(name, job)| (name, Mutex::new(Some(job))))
+        .unzip();
+    let jobs = Arc::new(jobs);
+    let (sender, receiver) = mpsc::channel::<(usize, Vec<Finding>)>();
+    // Starts a thread on the jobs from `from` on, each taken by one thread
+    // only; the thread ends after the job it is at once told to leave.
+    let work = |from: usize| {
+        let leave = Arc::new(AtomicBool::new(false));
+        let (jobs, sender, told) = (Arc::clone(&jobs), sender.clone(), Arc::clone(&leave));
+        std::thread::spawn(move || {
+            // After the last job, the ones before `from` that no thread
+            // took: a thread told to leave before it began its job (it
+            // started late, or was between two jobs) has left that job.
+            for place in (from..jobs.len()).chain(0..from) {
+                if told.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Some(job) = jobs[place].lock().ok().and_then(|mut job| job.take()) else {
+                    continue;
+                };
+                // A check that panics finds nothing; the panic hook logs it.
+                let found = std::panic::catch_unwind(AssertUnwindSafe(job)).unwrap_or_default();
+                if sender.send((place, found)).is_err() {
+                    break;
+                }
+            }
+        });
+        leave
+    };
+    let mut found: Vec<Option<Vec<Finding>>> = names.iter().map(|_| None).collect();
+    // The first job without findings: the one the newest thread is at.
+    let mut at = 0;
+    let mut leave = work(0);
+    while found.iter().any(Option::is_none) {
+        match receiver.recv_timeout(patience.min(left())) {
+            Ok((place, findings)) => {
+                found[place] = Some(findings);
+                while found.get(at).is_some_and(Option::is_some) {
+                    at += 1;
+                }
+            }
+            Err(_) if left().is_zero() => break,
+            Err(_) => {
+                // The job at `at` is slow: go on without it. (Past the last
+                // job, only slow ones are left to wait for.)
+                leave.store(true, Ordering::Relaxed);
+                at = (at + 1).min(found.len());
+                while found.get(at).is_some_and(Option::is_some) {
+                    at += 1;
+                }
+                if at < found.len() {
+                    leave = work(at);
+                }
+            }
+        }
+    }
+    let unfinished = names
+        .into_iter()
+        .zip(&found)
+        .filter(|(_, found)| found.is_none())
+        .map(|(name, _)| name)
+        .collect();
+    Found {
+        findings: found.into_iter().flatten().flatten().collect(),
+        unfinished,
+    }
+}
+
+/// The name [`findings_within`] gives the data rules as one check.
+pub const DATA_RULES: &str = "rules";
+
+/// [`findings`] within `limit`: the data rules, as one check named
+/// [`DATA_RULES`], then each built-in check (see `within`).
+pub fn findings_within(input: &Arc<Input>, rules: &Arc<Rules>, limit: Duration) -> Found {
+    // A check that starts git a few times takes about a second on a busy
+    // machine; the others take a few milliseconds.
+    const PATIENCE: Duration = Duration::from_secs(2);
+    let mut jobs: Vec<(String, Job)> = Vec::new();
+    {
+        let (input, rules) = (Arc::clone(input), Arc::clone(rules));
+        jobs.push((DATA_RULES.to_string(), Box::new(move || rules.run(&input))));
+    }
+    for name in &rules.builtins {
+        match builtin::find(name) {
+            Some(check) => {
+                let input = Arc::clone(input);
+                jobs.push((name.clone(), Box::new(move || check(&input))));
+            }
+            None => log(&format!("unknown builtin {name}")),
+        }
+    }
+    // Under a short limit, soon enough for the checks after a slow one.
+    within(jobs, limit, PATIENCE.min(limit / 3))
+}
+
+/// The note that says which checks did not finish within `limit`, for the
+/// answer of `event`. None for Stop and SubagentStop, where a note would be
+/// sent as a reason to keep going; the log has it.
+pub fn unfinished_note(event: &str, unfinished: &[String], limit: Duration) -> Option<Finding> {
+    if unfinished.is_empty() || event == "Stop" || event == "SubagentStop" {
+        return None;
+    }
+    let names: Vec<&str> = unfinished
+        .iter()
+        .map(|name| match name.as_str() {
+            DATA_RULES => "規則ファイルの規則",
+            name => name,
+        })
+        .collect();
+    Some(Finding::new(
+        "time-limit",
+        output::Kind::Context,
+        format!(
+            "yhooky の次の判定は {} 秒以内に終わらず、結果を待たずに進めた: {}。この判定が止める・知らせる内容は、今回は出ていない(PC の負荷が高いときに起きる)。",
+            limit.as_secs_f32(),
+            names.join("、")
+        ),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    fn job(name: &str, millis: u64) -> (String, Job) {
+        let found = vec![Finding::new(name, output::Kind::Context, name)];
+        (
+            name.to_string(),
+            Box::new(move || {
+                std::thread::sleep(Duration::from_millis(millis));
+                found
+            }),
+        )
+    }
+
+    fn names(found: &Found) -> Vec<&str> {
+        found.findings.iter().map(|f| f.rule.as_str()).collect()
+    }
+
+    #[test]
+    fn a_check_past_the_limit_costs_only_its_own_findings() {
+        // The times leave room for a machine whose processors are all in
+        // use, where a thread may take a few hundred milliseconds to start.
+        let jobs = vec![job("a", 0), job("slow", 60_000), job("b", 0)];
+        let start = Instant::now();
+        let found = within(
+            jobs,
+            Duration::from_millis(3000),
+            Duration::from_millis(300),
+        );
+        assert_eq!(names(&found), ["a", "b"]);
+        assert_eq!(found.unfinished, ["slow"]);
+        assert!(start.elapsed() < Duration::from_millis(20_000));
+    }
+
+    #[test]
+    fn a_slow_check_that_ends_within_the_limit_keeps_its_place() {
+        let jobs = vec![job("a", 0), job("slow", 400), job("b", 0)];
+        let found = within(
+            jobs,
+            Duration::from_millis(5000),
+            Duration::from_millis(100),
+        );
+        assert_eq!(names(&found), ["a", "slow", "b"]);
+        assert!(found.unfinished.is_empty());
+    }
+
+    #[test]
+    fn a_check_that_panics_finds_nothing_and_is_not_waited_for() {
+        let jobs: Vec<(String, Job)> = vec![
+            job("a", 0),
+            ("broken".to_string(), Box::new(|| panic!("broken check"))),
+            job("b", 0),
+        ];
+        let start = Instant::now();
+        let found = within(
+            jobs,
+            Duration::from_millis(30_000),
+            Duration::from_millis(15_000),
+        );
+        assert_eq!(names(&found), ["a", "b"]);
+        assert!(found.unfinished.is_empty());
+        assert!(start.elapsed() < Duration::from_millis(10_000));
+    }
+
+    #[test]
+    fn the_note_names_the_unfinished_checks_but_not_at_a_stop() {
+        let unfinished = [DATA_RULES.to_string(), "git-add-own-check".to_string()];
+        let limit = Duration::from_millis(7000);
+        let note = unfinished_note("PreToolUse", &unfinished, limit).unwrap();
+        assert_eq!(note.kind, output::Kind::Context);
+        assert!(note.message.contains("7 秒"));
+        assert!(
+            note.message
+                .contains("規則ファイルの規則、git-add-own-check")
+        );
+        assert!(unfinished_note("Stop", &unfinished, limit).is_none());
+        assert!(unfinished_note("SubagentStop", &unfinished, limit).is_none());
+        assert!(unfinished_note("PreToolUse", &[], limit).is_none());
+    }
+
+    #[test]
+    fn the_checks_after_each_slow_one_still_run() {
+        let jobs = vec![
+            job("slow", 60_000),
+            job("a", 0),
+            job("slower", 60_000),
+            job("b", 0),
+        ];
+        let found = within(
+            jobs,
+            Duration::from_millis(3000),
+            Duration::from_millis(300),
+        );
+        assert_eq!(names(&found), ["a", "b"]);
+        assert_eq!(found.unfinished, ["slow", "slower"]);
+    }
+
+    #[test]
+    fn every_check_runs_once() {
+        static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let counted = |name: &str, millis: u64| -> (String, Job) {
+            let (name, job) = job(name, millis);
+            (
+                name,
+                Box::new(move || {
+                    RUNS.fetch_add(1, Ordering::Relaxed);
+                    job()
+                }),
+            )
+        };
+        let jobs = vec![
+            counted("a", 0),
+            counted("slow", 300),
+            counted("b", 0),
+            counted("c", 0),
+        ];
+        let found = within(
+            jobs,
+            Duration::from_millis(5000),
+            Duration::from_millis(100),
+        );
+        assert_eq!(names(&found), ["a", "slow", "b", "c"]);
+        assert_eq!(RUNS.load(Ordering::Relaxed), 4);
+    }
 
     #[test]
     fn finds_the_rules_of_a_folder_above_within_the_repository() {
