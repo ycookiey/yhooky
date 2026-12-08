@@ -13,9 +13,12 @@
 //! note added to the context, the reminder arrived with the edit's result,
 //! after the file had changed, and copies were not kept (2026-10-11). The
 //! copy is where git-stage-own-edit keeps it:
-//! `<git-path stage-own-edit>/<sha1 of the repo-relative path>`.
+//! `<git-path stage-own-edit>/<sha1 of the repo-relative path>.<session id>`,
+//! or without the session id (the name every session shares: the one used
+//! before the copies were kept per session, and by a `begin` that knows no
+//! session). The session's own copy is looked for first.
 //!
-//! The copies are one per repository, not per session, and one stays behind
+//! A copy stays behind
 //! when `stage` fails or the file is committed another way. A copy counts
 //! only while it matches the file byte for byte, as it does right after
 //! `begin`; the edit that passes on it is remembered, so the edits after it
@@ -86,12 +89,26 @@ pub(crate) fn own_mark(input: &Input, hash: &str) -> PathBuf {
 
 /// The path of `path` from its repository's top, when git tracks it. The
 /// keys of the file's mark and copy are made from it.
+///
+/// Read with `-z`: without it git prints a path that has a character
+/// outside ASCII in quotes with escapes (`"a/\346\227\245.md"`,
+/// `core.quotepath`), which names no file, so such a file counted as
+/// unchanged and was never stopped, and its key was not the one
+/// git-stage-own-edit makes.
 pub(crate) fn tracked_rel(path: &Path) -> Option<String> {
     let (dir, name) = (path.parent()?, path.file_name()?.to_string_lossy());
     git(
         dir,
-        &["ls-files", "--full-name", "--error-unmatch", "--", &name],
+        &[
+            "ls-files",
+            "-z",
+            "--full-name",
+            "--error-unmatch",
+            "--",
+            &name,
+        ],
     )
+    .map(|rel| rel.trim_end_matches('\0').to_string())
     .filter(|rel| !rel.is_empty())
 }
 
@@ -121,12 +138,17 @@ pub(crate) fn as_last_edited(mark: &Path, path: &Path) -> bool {
     !recorded.is_empty() && content_hash(path).as_deref() == Some(recorded)
 }
 
-/// Whether `rel` in the repository at `top` is as in HEAD.
+/// Whether `rel` in the repository at `top` is as in HEAD, byte for byte.
+///
+/// `--no-textconv`: with a text conversion set for the file (Git for
+/// Windows sets one for PDF and Word files), `--quiet` compares the
+/// converted text, and a file written again with the same text counted as
+/// unchanged.
 pub(crate) fn unchanged(top: &Path, rel: &str) -> bool {
     Command::new("git")
         .arg("-C")
         .arg(top)
-        .args(["diff", "--quiet", "HEAD", "--", rel])
+        .args(["diff", "--quiet", "--no-textconv", "HEAD", "--", rel])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -134,17 +156,39 @@ pub(crate) fn unchanged(top: &Path, rel: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Where `git stage-own-edit begin` keeps its copy of the file `hash`
-/// names, in the repository at `top`.
-pub(crate) fn begin_copy(top: &Path, hash: &str) -> Option<PathBuf> {
+/// The folder where `git stage-own-edit begin` keeps its copies, in the
+/// repository at `top`.
+pub(crate) fn copy_store(top: &Path) -> Option<PathBuf> {
     let store = git(top, &["rev-parse", "--git-path", "stage-own-edit"])?;
     let store = PathBuf::from(windows_path(&store));
-    let store = if store.is_absolute() {
+    Some(if store.is_absolute() {
         store
     } else {
         top.join(store)
-    };
-    Some(store.join(hash))
+    })
+}
+
+/// Where `store` holds the copy of the file `hash` names for the session
+/// `session_id`: under the session's own name when there is such a copy,
+/// else under the name every session shares. The session id is cut down
+/// as git-stage-own-edit does (letters, digits, `-` and `_`).
+pub(crate) fn copy_in(store: &Path, hash: &str, session_id: &str) -> PathBuf {
+    let session: String = session_id
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    let own = store.join(format!("{hash}.{session}"));
+    if !session.is_empty() && own.is_file() {
+        own
+    } else {
+        store.join(hash)
+    }
+}
+
+/// Where `git stage-own-edit begin` keeps its copy of the file `hash`
+/// names, in the repository at `top`, for the session (see `copy_in`).
+pub(crate) fn begin_copy(top: &Path, hash: &str, session_id: &str) -> Option<PathBuf> {
+    Some(copy_in(&copy_store(top)?, hash, session_id))
 }
 
 /// The file an Edit, Write or MultiEdit names, when it exists.
@@ -231,7 +275,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
         let _ = remember("");
         return Vec::new();
     }
-    let Some(copy) = begin_copy(&top, &hash) else {
+    let Some(copy) = begin_copy(&top, &hash, &input.text("session_id")) else {
         return Vec::new();
     };
     let kept = fs::read(&copy).ok();
