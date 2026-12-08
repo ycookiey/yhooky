@@ -40,23 +40,25 @@
 //! prose (くらうど was split into 食らう and stopped, 2026-10-16), so it is
 //! left out.
 
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
 
+use super::avoid_words::Entry;
 use super::backslash::split_heredocs;
-use super::phrases;
 #[cfg(test)]
 use super::post_push::runs;
 use super::public_writing::{dialect_of, gh_dir, public_repo_of_command};
+use super::{morph, phrases};
 use crate::docs;
 use crate::input::Input;
 use crate::output::{Finding, Kind};
 use crate::text::windows_path;
 
 const ID: &str = "wago-verb-reminder";
+/// The verb table's name in the docs folder (`verb_table`).
+const VERB_TABLE: &str = "wago-verbs.tsv";
 
 /// Tools that put text into a page or a message.
 static TYPING_TOOL: LazyLock<Regex> = LazyLock::new(|| {
@@ -150,6 +152,25 @@ fn for_people(path: &str) -> bool {
     name.starts_with("readme") || name.ends_with(".html") || name.ends_with(".htm")
 }
 
+/// Whether `path` is one of the word tables (avoid-words, verbs), which list
+/// the words they note. Both sides are resolved first, since a table may be
+/// reached through a symbolic link while the edit names the real file.
+fn is_table(path: &str) -> bool {
+    let path = PathBuf::from(windows_path(&path.replace('\\', "/")));
+    let same = |table: PathBuf| match (std::fs::canonicalize(&table), std::fs::canonicalize(&path))
+    {
+        (Ok(a), Ok(b)) => a == b,
+        _ => {
+            let norm = |p: &Path| p.to_string_lossy().replace('\\', "/").to_lowercase();
+            norm(&table) == norm(&path)
+        }
+    };
+    [super::avoid_words::table_file(), verb_table_file()]
+        .into_iter()
+        .flatten()
+        .any(same)
+}
+
 /// The folders named in `$YHOOKY_AGENT_DOC_DIRS` (separated as PATH is:
 /// `;` on Windows), as lowercase paths with `/` and a trailing `/`.
 fn agent_doc_dirs() -> Vec<String> {
@@ -186,46 +207,63 @@ fn for_agents(path: &str, dirs: &[String]) -> bool {
     dirs.iter().any(|dir| path.starts_with(dir.as_str()))
 }
 
-fn dictionary_dir() -> Option<PathBuf> {
-    match std::env::var("YHOOKY_UNIDIC_DIR") {
-        Ok(dir) if !dir.is_empty() => Some(PathBuf::from(windows_path(&dir))),
-        _ => Some(std::env::current_exe().ok()?.parent()?.join("unidic")),
+/// The verb table's path: `$WAGO_VERBS_FILE`, else the one in the docs folder.
+fn verb_table_file() -> Option<PathBuf> {
+    match std::env::var("WAGO_VERBS_FILE") {
+        Ok(file) if !file.trim().is_empty() => Some(super::avoid_words::expand(&file)),
+        _ => {
+            let dir = std::env::var("YHOOKY_DOCS_DIR").ok()?;
+            (!dir.trim().is_empty()).then(|| super::avoid_words::expand(&dir).join(VERB_TABLE))
+        }
     }
-    .filter(|dir| dir.join("metadata.json").is_file())
 }
 
-/// The words of `text` to note, or None without a dictionary.
-fn analyze(text: &str) -> Option<Vec<String>> {
-    use lindera::dictionary::load_dictionary_with_options;
-    use lindera::mode::Mode;
-    use lindera::segmenter::Segmenter;
-
-    let Some(dir) = dictionary_dir() else {
-        crate::log("wago-verb-reminder: no dictionary (YHOOKY_UNIDIC_DIR or <exe dir>/unidic)");
-        return None;
+/// The verb table: `$WAGO_VERBS_FILE`, else `wago-verbs.tsv` in the docs
+/// folder. Same format as the avoid-words table (verb, what to say instead,
+/// note, exceptions); the verb is matched by lexeme, so one line covers its
+/// inflected forms and kana spelling. Empty when there is none.
+fn verb_table() -> Vec<Entry> {
+    let Some(path) = verb_table_file() else {
+        return Vec::new();
     };
-    let dictionary = load_dictionary_with_options(&dir.to_string_lossy(), true)
-        .map_err(|e| crate::log(&format!("wago-verb-reminder: {e}")))
-        .ok()?;
-    let segmenter = Segmenter::new(Mode::Normal, dictionary, None);
-    let mut tokens = segmenter
-        .segment(Cow::Borrowed(text))
-        .map_err(|e| crate::log(&format!("wago-verb-reminder: {e}")))
-        .ok()?;
-    // details: part of speech, its subcategory, lexeme, base spelling, word type.
-    let details: Vec<Vec<String>> = tokens
-        .iter_mut()
-        .map(|t| t.details().iter().map(|d| d.to_string()).collect())
-        .collect();
-    fn field(d: &[String], i: usize) -> &str {
-        d.get(i).map(String::as_str).unwrap_or("")
+    match std::fs::read(&path) {
+        Ok(bytes) => super::avoid_words::parse(&String::from_utf8_lossy(&bytes)),
+        Err(_) => Vec::new(),
     }
-    Some(pick(details.iter().map(|d| Word {
-        pos: field(d, 0),
-        lexeme: field(d, 2),
-        base: field(d, 3),
-        word_type: field(d, 4),
-    })))
+}
+
+/// The verbs of `text` to note, or None without a dictionary. With a verb
+/// table, only the verbs in it, each shown with what to say instead;
+/// without one, every native verb.
+fn analyze(text: &str, table: &[Entry]) -> Option<Vec<String>> {
+    let words = morph::tokens(text)?;
+    if table.is_empty() {
+        return Some(pick(words.iter().map(|w| Word {
+            pos: &w.pos,
+            lexeme: &w.lexeme,
+            base: &w.base,
+            word_type: &w.word_type,
+        })));
+    }
+    let mut found: Vec<String> = Vec::new();
+    for entry in table {
+        let hit = words
+            .iter()
+            .find(|w| w.pos == "動詞" && (w.lexeme == entry.word || w.base == entry.word));
+        if let Some(w) = hit {
+            let shown = if w.base.is_empty() || w.base == "*" {
+                &w.lexeme
+            } else {
+                &w.base
+            };
+            found.push(if entry.instead.is_empty() {
+                shown.to_string()
+            } else {
+                format!("{shown} → {}", entry.instead)
+            });
+        }
+    }
+    Some(found)
 }
 
 /// What a gh command publishes, each piece on lines of its own: the
@@ -309,6 +347,10 @@ pub(super) fn outgoing_text(input: &Input) -> Option<Outgoing> {
         return None;
     }
     let path = input.text("tool_input.file_path");
+    // A word table lists the words it notes; writing it is not using them.
+    if is_table(&path) {
+        return None;
+    }
     let agents = for_agents(&path, &agent_doc_dirs());
     if !agents && !for_people(&path) {
         return None;
@@ -335,7 +377,7 @@ pub(super) fn outgoing_text(input: &Input) -> Option<Outgoing> {
 /// Where the text is, as a note names it.
 fn place(for_agents: bool) -> &'static str {
     if for_agents {
-        "agent が読む文書(CLAUDE.md・SKILL.md・.claude の下の文書など)"
+        "agent が読む文書(CLAUDE.md・SKILL.md・.claude 配下の文書など)"
     } else {
         "外部向けの日本語の文"
     }
@@ -347,9 +389,17 @@ const AGENT_WHY: &str = "読んだ agent は、文書の語を自分の出力に
 
 /// The note on native verbs, if any are found.
 fn verb_note(text: &str, for_agents: bool) -> Option<String> {
-    let mut words = analyze(text)?;
+    let table = verb_table();
+    let mut words = analyze(text, &table)?;
     if words.is_empty() {
         return None;
+    }
+    let place = place(for_agents);
+    if !table.is_empty() {
+        return Some(format!(
+            "{place}に、言い換えを検討する動詞がある(表 {VERB_TABLE}。活用した形・かな書きも含む): {}。置き換えは任意。",
+            words.join("、")
+        ));
     }
     let more = words.len().saturating_sub(LIMIT);
     words.truncate(LIMIT);
@@ -363,7 +413,6 @@ fn verb_note(text: &str, for_agents: bool) -> Option<String> {
         Some(path) => format!("規則1(具体的な語を選ぶ)とは別の観点({path} の規則19)。"),
         None => "具体的な語を選ぶこととは別の観点。".to_string(),
     };
-    let place = place(for_agents);
     Some(format!(
         "{place}に、熟語でない動詞(和語)がある: {}{rest}。熟語で表現するほうが伝わるかを再検討する。置き換えは任意。{axis}",
         words.join("・")
@@ -641,13 +690,12 @@ mod tests {
     /// examples/build_unidic.rs> cargo test.
     #[test]
     fn analyzes_with_the_dictionary() {
-        if dictionary_dir().is_none() || std::env::var("YHOOKY_UNIDIC_DIR").is_err() {
+        if morph::dictionary_dir().is_none() || std::env::var("YHOOKY_UNIDIC_DIR").is_err() {
             eprintln!("skipped: set YHOOKY_UNIDIC_DIR to run");
             return;
         }
-        let words =
-            analyze("設定を確認する。足りない項目を足して、結果を確かめる。条件によって違う。")
-                .unwrap();
+        let text = "設定を確認する。足りない項目を足して、結果を確かめる。条件によって違う。";
+        let words = analyze(text, &[]).unwrap();
         assert!(words.contains(&"足す".to_string()), "{words:?}");
         assert!(words.contains(&"確かめる".to_string()), "{words:?}");
         assert!(
@@ -656,5 +704,9 @@ mod tests {
                 .any(|w| w == "為る" || w == "する" || w == "因る" || w == "よる"),
             "{words:?}"
         );
+        // With a table, only its verbs, in any form, with what to say instead.
+        let table = super::super::avoid_words::parse("確かめる\t確認する\n要る\t必要\n");
+        let words = analyze("結果をたしかめた。足りない項目を足す。", &table).unwrap();
+        assert_eq!(words, vec!["たしかめる → 確認する".to_string()]);
     }
 }

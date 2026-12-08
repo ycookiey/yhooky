@@ -124,6 +124,36 @@ pub fn find<'a>(text: &str, entries: &'a [Entry]) -> Vec<&'a Entry> {
         .collect()
 }
 
+/// Like `find`, but a Japanese entry is matched as words compared by lexeme
+/// (src/builtin/morph.rs): 並ぶ also finds 並んだ・ならんで・並べば, and の側
+/// finds 保存先の側 but not 側面, which is one word. Entries of ASCII letters
+/// and digits are matched as in `find`. None without a dictionary.
+pub fn find_by_words<'a>(text: &str, entries: &'a [Entry]) -> Option<Vec<&'a Entry>> {
+    let words = super::morph::tokens(text)?;
+    let lowered = text.to_ascii_lowercase();
+    Some(
+        entries
+            .iter()
+            .filter(|entry| {
+                if entry.word.is_ascii() {
+                    return !find(text, std::slice::from_ref(entry)).is_empty();
+                }
+                let Some(pattern) = super::morph::tokens(&entry.word) else {
+                    return false;
+                };
+                let covered: Vec<(usize, usize)> = entry
+                    .exceptions
+                    .iter()
+                    .flat_map(|e| places(&lowered, &e.to_ascii_lowercase()))
+                    .collect();
+                super::morph::find_sequence(&words, &pattern)
+                    .iter()
+                    .any(|&(at, end)| !covered.iter().any(|&(a, b)| a <= at && end <= b))
+            })
+            .collect(),
+    )
+}
+
 /// `~` and `~/...` as the home folder; other paths as Windows writes them.
 pub(super) fn expand(path: &str) -> PathBuf {
     let path = path.trim();
@@ -137,7 +167,7 @@ pub(super) fn expand(path: &str) -> PathBuf {
 }
 
 /// The table's path: `$AVOID_WORDS_FILE`, else the one in the docs folder.
-fn table_file() -> Option<PathBuf> {
+pub(super) fn table_file() -> Option<PathBuf> {
     match std::env::var("AVOID_WORDS_FILE") {
         Ok(file) if !file.trim().is_empty() => Some(expand(&file)),
         _ => {
@@ -186,7 +216,7 @@ fn message(found: &[&Entry], table: &Path, for_agents: bool) -> String {
     };
     if for_agents {
         return format!(
-            "agent が読む文書(CLAUDE.md・SKILL.md・.claude の下の文書など)に、外部向けの文で使用しないと定めた語がある({})。読んだ agent は、文書の語を自分の出力に使うので、代替の表現で書き直す。規則の例として挙げた語は残してよい。{lines}{rest}",
+            "agent が読む文書(CLAUDE.md・SKILL.md・.claude 配下の文書など)に、外部向けの文で使用しないと定めた語がある({})。読んだ agent は、文書の語を自分の出力に使うので、代替の表現で書き直す。規則の例として挙げた語は残してよい。{lines}{rest}",
             table.display()
         );
     }
@@ -214,7 +244,7 @@ fn check(input: &Input, table: &Path) -> Vec<Finding> {
     else {
         return Vec::new();
     };
-    let found = find(&text, &entries);
+    let found = find_by_words(&text, &entries).unwrap_or_else(|| find(&text, &entries));
     if found.is_empty() {
         return Vec::new();
     }
@@ -297,6 +327,47 @@ mod tests {
         assert_eq!(expand("~/.claude/docs"), home.join(".claude/docs"));
         assert_eq!(expand("/c/x/t.tsv"), PathBuf::from("C:/x/t.tsv"));
         assert_eq!(expand("~x/t"), PathBuf::from("~x/t"));
+    }
+
+    /// Runs only with a dictionary: YHOOKY_UNIDIC_DIR=<dir> cargo test.
+    #[test]
+    fn finds_words_in_any_form() {
+        if std::env::var("YHOOKY_UNIDIC_DIR").is_err()
+            || super::super::morph::dictionary_dir().is_none()
+        {
+            eprintln!("skipped: set YHOOKY_UNIDIC_DIR to run");
+            return;
+        }
+        let entries = parse("並ぶ\t同じ\nの側\t\n帯\t\n");
+        let words = |text: &str| -> Vec<String> {
+            find_by_words(text, &entries)
+                .unwrap()
+                .iter()
+                .map(|e| e.word.clone())
+                .collect()
+        };
+        for text in ["勝利数が並んだ", "2チームがならんでいる", "首位に並べば"]
+        {
+            assert_eq!(words(text), vec!["並ぶ"], "{text}");
+        }
+        assert_eq!(words("保存先の側にある"), vec!["の側"]);
+        assert!(words("Aの側面を見る").is_empty());
+        assert!(words("勝利数の並び").is_empty());
+        // Whether 帯 inside compounds is a word of its own (its exceptions are
+        // then still needed): printed, not asserted.
+        for text in [
+            "時間帯",
+            "携帯",
+            "帯域",
+            "所帯",
+            "一帯",
+            "帯び",
+            "帯電",
+            "連帯",
+            "帯の色",
+        ] {
+            eprintln!("帯 in {text}: {:?}", words(text));
+        }
     }
 
     #[test]

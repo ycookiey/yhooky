@@ -18,6 +18,7 @@ pub mod label;
 pub mod label_reply;
 pub mod label_undefined;
 pub mod language;
+pub mod morph;
 pub mod pending_marker;
 pub mod phrases;
 pub mod post_push;
