@@ -228,7 +228,10 @@ fn message(found: &[&Entry], table: &Path, for_agents: bool) -> String {
 
 /// The check with the table at `table`.
 fn check(input: &Input, table: &Path) -> Vec<Finding> {
-    if input.event() != "PreToolUse" {
+    if !matches!(
+        input.event().as_str(),
+        "PreToolUse" | crate::text_lint::EVENT
+    ) {
         return Vec::new();
     }
     // The table first: finding the text may run `gh`.

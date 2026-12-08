@@ -202,6 +202,41 @@ This match leaves out only text that is surely data, and only in a Bash command 
 
 So a PR body or a commit message that mentions `git push` is not taken for a push. A heredoc given to a script (`bash x.sh <<'EOF'`) or written to a script file still counts.
 
+## Checking a draft before it is sent
+
+A hook sees a draft only when a tool writes or sends it, and the built-in word checks look at a written file only when it is the README or an HTML page of a public repository, or a document an agent reads. A draft of a chat message or a pull request body kept in another file is therefore checked only when a tool sends it, and not at all when a person copies and sends it. `yhooky text-lint` checks such files on demand, wherever they are, like a linter in CI:
+
+```sh
+yhooky text-lint drafts/reply.md drafts/pr-body.md
+```
+
+For each finding it prints the file, the lines a rule's patterns matched (a built-in check names what it found in its message instead), the rule's id, and its message. A file with nothing found prints nothing:
+
+```
+drafts/reply.md:2: [text-lint-space]
+Remove the space between Japanese text and Latin letters or digits.
+```
+
+It exits 0 when nothing was found and 1 when anything was found, whatever the rule's action; 2 when no file is given or a file cannot be read (the other files are still checked). Problems in rule files go to stderr as `problem: …`. A script that shows or sends the draft can stop on any status other than 0.
+
+Rules are read from the same folders as for a hook (see "Rules"). When `CLAUDE_PROJECT_DIR` is not set, as when run from a shell, the project is found from the working folder.
+
+Each file is checked as an input whose event is `TextLint`, with its path in `tool_input.file_path` and its text in `tool_input.content` (read as UTF-8; a byte order mark is removed and CRLF is read as LF). The input has no tool name, so a rule with `tools` does not match. A rule takes part by naming the event:
+
+```toml
+[[rule]]
+id = "text-lint-space"
+event = "TextLint"
+fields = ["tool_input.content"]
+all = ['[\p{Hiragana}\p{Katakana}\p{Han}] [A-Za-z0-9]|[A-Za-z0-9] [\p{Hiragana}\p{Katakana}\p{Han}]']
+action = "context"
+message = "Remove the space between Japanese text and Latin letters or digits."
+```
+
+The built-in word checks `wago-verb-reminder` and `avoid-words-reminder` take part when a rule file turns them on (`builtins = [...]`); the other built-in checks ignore a `TextLint` input. They read the file as they read a pull request body, leaving out Markdown code and URLs (in an `.html` file, tags), while rules read the file as it is. They only note what they find. Their tables and settings (`YHOOKY_DOCS_DIR`, `AVOID_WORDS_FILE`, `WAGO_VERBS_FILE`, `YHOOKY_UNIDIC_DIR`) come from the environment; the `env` block of Claude Code's `settings.json` reaches the commands Claude Code runs, but not a shell you open yourself. Without a verb table, `wago-verb-reminder` lists every native Japanese verb, so almost any Japanese text exits 1.
+
+In a `yhooky test` case file, give the event in the case's input: `input = { hook_event_name = "TextLint", tool_input = { file_path = "draft.md", content = "これは AI の話" } }`.
+
 ## Commands
 
 ```sh
@@ -209,6 +244,7 @@ yhooky hook                   # run as a hook: input on stdin, answer on stdout
 yhooky explain                # for the input on stdin, print what each rule returns, as JSON lines
 yhooky check                  # read the rule files and report the ones that cannot be used
 yhooky test <cases.toml>...   # check rules against example inputs (format in src/cases.rs)
+yhooky text-lint <file>...    # check draft files with the TextLint rules and the built-in word checks; exits 1 when anything is found, 2 when a file cannot be read
 yhooky language-check <f>     # list the turns of past transcripts that language-guard would stop
 yhooky show-file <path>...    # open each file's folder in Explorer with the file selected, then minimize it (started by sendfile-to-ysidepaney)
 yhooky notices                # print THIRD-PARTY-NOTICES.md and DEPENDENCY-LICENSES.txt, the licenses of code taken from other projects and of the crates yhooky is built from

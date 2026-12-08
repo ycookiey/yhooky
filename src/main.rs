@@ -1,6 +1,9 @@
 //! yhooky hook                 run as a hook: input on stdin, answer on stdout
 //! yhooky explain              what each rule finds for the input on stdin, as JSON lines
 //! yhooky check                read every rule file and report the ones that cannot be used
+//! yhooky text-lint <file>...  check files as text to be sent or published, like a linter
+//!                             in CI (src/text_lint.rs); exits 1 when anything is found,
+//!                             2 when no file is given or one cannot be read
 //! yhooky test <cases.toml>... check rules against example inputs (src/cases.rs)
 //! yhooky language-check <f>   the turns of a past transcript language-guard would block
 //! yhooky show-file <path>...  open each file's folder in Explorer with the file selected,
@@ -113,6 +116,51 @@ fn check() -> ExitCode {
     }
 }
 
+/// Checks each file as outgoing text (src/text_lint.rs) and prints what the
+/// rules found. Exits 1 when anything was found, 2 when a file could not be
+/// read or none was given, so a script can stop on it as on a failed test.
+fn text_lint(files: &[String]) -> ExitCode {
+    if files.is_empty() {
+        eprintln!("usage: yhooky text-lint <file>...");
+        return ExitCode::from(2);
+    }
+    // Run from a shell, CLAUDE_PROJECT_DIR is not set: the project is then
+    // found from the working folder, as a session started there would.
+    let project = yhooky::project_dir().or_else(|| {
+        std::env::current_dir()
+            .ok()
+            .and_then(|dir| yhooky::find_project(&dir))
+    });
+    let rules = Rules::load(&yhooky::rule_dirs_with(project));
+    for problem in &rules.problems {
+        eprintln!("problem: {problem}");
+    }
+    let (mut found, mut unreadable) = (0, false);
+    for file in files {
+        match yhooky::text_lint::read_text(Path::new(file)) {
+            Ok(text) => {
+                let report = yhooky::text_lint::check(file, &text, &rules);
+                found += report.findings.len();
+                let printed = yhooky::text_lint::format(file, &report);
+                if !printed.is_empty() {
+                    yhooky::outln!("{}\n", printed.trim_end());
+                }
+            }
+            Err(why) => {
+                eprintln!("{file}: {why}");
+                unreadable = true;
+            }
+        }
+    }
+    if unreadable {
+        ExitCode::from(2)
+    } else if found > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -126,6 +174,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("check") => check(),
+        Some("text-lint") => text_lint(&args[1..]),
         Some("test") => {
             let mut failed = 0;
             for file in &args[1..] {

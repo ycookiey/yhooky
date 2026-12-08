@@ -27,6 +27,7 @@ pub mod repo;
 pub mod rules;
 pub mod shell;
 pub mod text;
+pub mod text_lint;
 
 use input::Input;
 use output::Finding;
@@ -84,11 +85,16 @@ pub fn project_dir() -> Option<PathBuf> {
 /// The folders rules are read from, in order: the user's, then the
 /// project's (see `find_project`) when it is another folder.
 pub fn rule_dirs() -> Vec<PathBuf> {
+    rule_dirs_with(project_dir())
+}
+
+/// As `rule_dirs`, with `project` as the project folder.
+pub fn rule_dirs_with(project: Option<PathBuf>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(home) = home() {
         dirs.push(rules_in(&home));
     }
-    if let Some(project) = project_dir() {
+    if let Some(project) = project {
         let dir = rules_in(&project);
         let same = dirs.first().is_some_and(|d| {
             d.canonicalize()

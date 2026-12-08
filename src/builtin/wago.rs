@@ -314,6 +314,15 @@ pub(super) struct Outgoing {
 /// The text to look at, if this call writes Japanese for other people.
 /// avoid-words-reminder looks at the same text.
 pub(super) fn outgoing_text(input: &Input) -> Option<Outgoing> {
+    // `yhooky text-lint`: a file read as text to be sent, wherever it is.
+    if input.event() == crate::text_lint::EVENT {
+        let path = input.text("tool_input.file_path");
+        return Some(Outgoing {
+            text: prose(&path, &input.text("tool_input.content")),
+            sends: false,
+            for_agents: false,
+        });
+    }
     let tool = input.tool();
     if TYPING_TOOL.is_match(&tool) {
         let fields: Vec<String> = TYPING_FIELDS.iter().map(|f| f.to_string()).collect();
@@ -433,7 +442,10 @@ fn phrase_note(text: &str, for_agents: bool) -> Option<String> {
 }
 
 pub fn run(input: &Input) -> Vec<Finding> {
-    if input.event() != "PreToolUse" {
+    if !matches!(
+        input.event().as_str(),
+        "PreToolUse" | crate::text_lint::EVENT
+    ) {
         return Vec::new();
     }
     let Some(Outgoing {
