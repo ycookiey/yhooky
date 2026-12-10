@@ -39,16 +39,27 @@ static ITEM: LazyLock<Regex> = LazyLock::new(|| {
 /// one option, the series and what is wrong with it. Words in `extra` (and
 /// those label-undefined-guard skips) are not IDs.
 fn uneven(text: &str, extra: &[String]) -> Vec<String> {
+    // A skipped word (a product name such as `D1`) still counts when an item
+    // of the same letters that is not skipped stands beside it: `D1` and
+    // `D2` listed together are options.
     let mut series: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    let mut held: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
     for line in super::label::prose(text) {
         if let Some(c) = ITEM.captures(&line)
             && let Ok(n) = c[2].parse::<u32>()
         {
             let word = format!("{}{}", &c[1], &c[2]);
-            if skipped(&word) || extra.contains(&word) {
-                continue;
-            }
-            series.entry(c[1].to_string()).or_default().insert(n);
+            let target = if skipped(&word) || extra.contains(&word) {
+                &mut held
+            } else {
+                &mut series
+            };
+            target.entry(c[1].to_string()).or_default().insert(n);
+        }
+    }
+    for (letters, numbers) in held {
+        if let Some(listed) = series.get_mut(&letters) {
+            listed.extend(numbers);
         }
     }
     let mut found = Vec::new();
@@ -137,5 +148,17 @@ mod tests {
     fn words_that_name_something_else_are_not_ids() {
         assert!(found("- UTF8 の扱い\n- F5 で読み込み直す\n- RQ2 の結果").is_empty());
         assert!(uneven("- EC2 で動かす", &["EC2".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn a_skipped_word_beside_its_series_is_an_option() {
+        let skip = ["D1".to_string()];
+        assert!(uneven("- D1 作る\n- D2 戻す\n- D3 止める", &skip).is_empty());
+        assert!(uneven("- D1 に置く", &skip).is_empty());
+        assert_eq!(
+            uneven("- D2 戻す\n- D3 止める", &skip),
+            ["D2・D3 は D1 から始まっていない"]
+        );
+        assert!(found("- F1 作る\n- F2 戻す").is_empty());
     }
 }
