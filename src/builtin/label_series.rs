@@ -3,11 +3,13 @@
 //! The options a reply asks the user to choose from are list items that start
 //! with an option ID (`- D1 …`, `1. **D2** …`). Within each letter series the
 //! numbers should run from 1 without a gap, and a series should hold more
-//! than one option: a lone `F1`, or `A2` next to a `C1` (a number carried on
+//! than one option: a lone `E1`, or an `A2` with no `A1` (a number carried on
 //! from an earlier reply), reads as options missing. Keeps Claude from
 //! stopping once and asks to number each series from 1, or to drop the
 //! number of a lone proposal. Code blocks, quoted lines and inline code are
-//! left out, as in label-guard. A rewrite is never blocked again
+//! left out, as in label-guard, and words of the ID shape that name something
+//! else (`UTF8`, `F5`, `RQ2`, and `LABEL_UNDEFINED_GUARD_SKIP`) are not IDs,
+//! as in label-undefined-guard. A rewrite is never blocked again
 //! (`stop_hook_active`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -18,26 +20,34 @@ use regex::Regex;
 use crate::input::Input;
 use crate::output::{Finding, Kind};
 
+use super::label_undefined::{skip_list, skipped};
+
 const ID: &str = "label-series-guard";
 
 /// A list item (`-`, `*`, `+` or `1.`) that starts with an option ID: one to
-/// three capital letters and one or two digits, maybe in bold, then anything
-/// but a letter or digit (so `A1B`, `A123` and `UTF8x` are not IDs).
+/// three capital letters and one or two digits, maybe in bold, then a space,
+/// a delimiter or the end of the line (so `A1B`, `A123`, `UTF8x` and a
+/// counter after the digits, as in `PC5列`, are not IDs).
 static ITEM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^[[:space:]]*(?:[-*+]|[0-9]+\.)[[:space:]]+(?:\*\*)?([A-Z]{1,3})([0-9]{1,2})(?:\*\*)?(?:[^0-9A-Za-z]|$)",
+        r"^[[:space:]]*(?:[-*+]|[0-9]+\.)[[:space:]]+(?:\*\*)?([A-Z]{1,3})([0-9]{1,2})(?:\*\*)?(?:[[:space:]:：.、。)）/]|$)",
     )
     .unwrap()
 });
 
 /// For each letter series whose list items do not run 1, 2, … with more than
-/// one option, the series and what is wrong with it.
-fn uneven(text: &str) -> Vec<String> {
+/// one option, the series and what is wrong with it. Words in `extra` (and
+/// those label-undefined-guard skips) are not IDs.
+fn uneven(text: &str, extra: &[String]) -> Vec<String> {
     let mut series: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
     for line in super::label::prose(text) {
         if let Some(c) = ITEM.captures(&line)
             && let Ok(n) = c[2].parse::<u32>()
         {
+            let word = format!("{}{}", &c[1], &c[2]);
+            if skipped(&word) || extra.contains(&word) {
+                continue;
+            }
             series.entry(c[1].to_string()).or_default().insert(n);
         }
     }
@@ -74,7 +84,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
     if text.is_empty() {
         return Vec::new();
     }
-    let found = uneven(&text);
+    let found = uneven(&text, &skip_list());
     if found.is_empty() {
         return Vec::new();
     }
@@ -93,29 +103,39 @@ pub fn run(input: &Input) -> Vec<Finding> {
 mod tests {
     use super::*;
 
+    fn found(text: &str) -> Vec<String> {
+        uneven(text, &[])
+    }
+
     #[test]
     fn a_series_from_one_without_a_gap_passes() {
-        assert!(uneven("- D1 進める\n- D2 戻す\n- D3 止める").is_empty());
-        assert!(uneven("1. **A1** 案\n2. **A2** 案").is_empty());
-        assert!(uneven("- E1 入れる\n- E2 入れない\n- F1 残す\n- F2 消す").is_empty());
+        assert!(found("- D1 進める\n- D2 戻す\n- D3 止める").is_empty());
+        assert!(found("1. **A1** 案\n2. **A2** 案").is_empty());
+        assert!(found("- E1 入れる\n- E2 入れない\n- G1 残す\n- G2 消す").is_empty());
     }
 
     #[test]
     fn a_lone_option_or_a_number_carried_on_is_found() {
         assert_eq!(
-            uneven("- F1 作る\n- A2 作り直す"),
-            ["A2 は A1 から始まっていない", "F1 だけで、F2 が無い"]
+            found("- E1 作る\n- A2 作り直す"),
+            ["A2 は A1 から始まっていない", "E1 だけで、E2 が無い"]
         );
         assert_eq!(
-            uneven("- K1 進める\n- K3 止める"),
+            found("- K1 進める\n- K3 止める"),
             ["K1・K3 は K2 が抜けている"]
         );
     }
 
     #[test]
     fn ids_inside_sentences_code_and_quotes_are_not_items() {
-        assert!(uneven("A1 で進める。F1 は入れた。").is_empty());
-        assert!(uneven("```\n- F1 x\n```\n> - G1 y\n- `H1` z").is_empty());
-        assert!(uneven("- UTF8x の扱い\n- A123 の版").is_empty());
+        assert!(found("A1 で進める。E1 は入れた。").is_empty());
+        assert!(found("```\n- E1 x\n```\n> - G1 y\n- `H1` z").is_empty());
+        assert!(found("- UTF8x の扱い\n- A123 の版\n- PC5列の表").is_empty());
+    }
+
+    #[test]
+    fn words_that_name_something_else_are_not_ids() {
+        assert!(found("- UTF8 の扱い\n- F5 で読み込み直す\n- RQ2 の結果").is_empty());
+        assert!(uneven("- EC2 で動かす", &["EC2".to_string()]).is_empty());
     }
 }
