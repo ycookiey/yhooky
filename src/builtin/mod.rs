@@ -16,6 +16,7 @@ pub mod head_trunc;
 pub mod heredoc_size;
 pub mod label;
 pub mod label_reply;
+pub mod label_series;
 pub mod label_undefined;
 pub mod language;
 pub mod morph;
@@ -34,7 +35,7 @@ pub mod wago;
 type Check = fn(&Input) -> Vec<Finding>;
 
 /// Every built-in check, by the name a rule file uses.
-pub const ALL: [(&str, Check); 21] = [
+pub const ALL: [(&str, Check); 22] = [
     ("backslash-shrink-guard", backslash::run),
     ("rm-junction-guard", rm_junction::run),
     ("askuser-label-guard", askuser::run),
@@ -47,6 +48,7 @@ pub const ALL: [(&str, Check); 21] = [
     ("cut-truncation-reminder", cut_trunc::run),
     ("label-guard", label::run),
     ("label-undefined-guard", label_undefined::run),
+    ("label-series-guard", label_series::run),
     ("label-reply-guard", label_reply::run),
     ("language-guard", language::run),
     ("turn-state", turn_state::run),
