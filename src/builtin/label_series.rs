@@ -26,9 +26,10 @@ const ID: &str = "label-series-guard";
 
 /// A list item (`-`, `*`, `+` or `1.`) that starts with an option ID: one to
 /// three capital letters and one or two digits, maybe in bold, then a space,
-/// a delimiter (an opening parenthesis too, as in `A1(推奨): …`) or the end
-/// of the line (so `A1B`, `A123`, `UTF8x` and a counter after the digits, as
-/// in `PC5列`, are not IDs).
+/// a delimiter (an opening parenthesis too, half- or full-width, as in
+/// `A1(推奨): …`, 推奨 = recommended) or the end of the line (so `A1B`,
+/// `A123`, `UTF8x` and a counter after the digits, as in `PC5列`, are not
+/// IDs).
 static ITEM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"^[[:space:]]*(?:[-*+]|[0-9]+\.)[[:space:]]+(?:\*\*)?([A-Z]{1,3})([0-9]{1,2})(?:\*\*)?(?:[[:space:]:：.、。(（)）/]|$)",
