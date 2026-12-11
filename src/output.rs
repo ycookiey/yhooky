@@ -32,7 +32,7 @@ impl Finding {
 }
 
 /// What to do with a refusal that is wrong, added to one refusal a session.
-const WRONG_REFUSAL: &str = "\n(指摘が外れなら、従ったうえで「hook の誤検知: [名前]」と理由を 1 行で伝え、作業の区切りで直しか削除を提案する)";
+const WRONG_REFUSAL: &str = "\n(指摘が外れなら、従ったうえで「hook の誤検知: [名前]」と理由を 1 行で伝え、作業の区切りで直しか削除を提案する。理由は推測で書かず、規則の定義(規則のファイル、組み込みの規則はコード)を読んでから書く)";
 
 /// Ends every refusal (Deny, Block) with the name of its rule in brackets,
 /// so that a refusal that is wrong can be reported by name. With `explain`,
