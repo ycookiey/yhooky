@@ -26,11 +26,12 @@ const ID: &str = "label-series-guard";
 
 /// A list item (`-`, `*`, `+` or `1.`) that starts with an option ID: one to
 /// three capital letters and one or two digits, maybe in bold, then a space,
-/// a delimiter or the end of the line (so `A1B`, `A123`, `UTF8x` and a
-/// counter after the digits, as in `PC5列`, are not IDs).
+/// a delimiter (an opening parenthesis too, as in `A1(推奨): …`) or the end
+/// of the line (so `A1B`, `A123`, `UTF8x` and a counter after the digits, as
+/// in `PC5列`, are not IDs).
 static ITEM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^[[:space:]]*(?:[-*+]|[0-9]+\.)[[:space:]]+(?:\*\*)?([A-Z]{1,3})([0-9]{1,2})(?:\*\*)?(?:[[:space:]:：.、。)）/]|$)",
+        r"^[[:space:]]*(?:[-*+]|[0-9]+\.)[[:space:]]+(?:\*\*)?([A-Z]{1,3})([0-9]{1,2})(?:\*\*)?(?:[[:space:]:：.、。(（)）/]|$)",
     )
     .unwrap()
 });
@@ -123,6 +124,8 @@ mod tests {
         assert!(found("- D1 進める\n- D2 戻す\n- D3 止める").is_empty());
         assert!(found("1. **A1** 案\n2. **A2** 案").is_empty());
         assert!(found("- E1 入れる\n- E2 入れない\n- G1 残す\n- G2 消す").is_empty());
+        assert!(found("- A1(推奨): 案\n- A2: 案\n- A3: 案").is_empty());
+        assert!(found("- **A1（推奨）**: 案\n- **A2**: 案").is_empty());
     }
 
     #[test]
