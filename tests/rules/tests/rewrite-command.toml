@@ -1,0 +1,172 @@
+# rewrite-command changes the command's name in place; what it cannot change
+# in place is stopped as deny-once stops it.
+[setup]
+env = { RULE_ONCE_STATE_DIR = "{root}/rule-once" }
+
+[[case]]
+name = "plain"
+rule = "sample-rewrite"
+expect = "rewrite"
+command = "sed -i 's/a/b/' x.txt"
+rewritten = "sed-keep-eol -i 's/a/b/' x.txt"
+contains = "`sed` 1 か所を `sed-keep-eol` に書き換えて実行した"
+
+[[case]]
+name = "with-a-backup-suffix"
+rule = "sample-rewrite"
+expect = "rewrite"
+command = "sed -E -i.bak 's/a+/b/' x.txt"
+rewritten = "sed-keep-eol -E -i.bak 's/a+/b/' x.txt"
+
+[[case]]
+name = "long-option"
+rule = "sample-rewrite"
+expect = "rewrite"
+command = "sed --in-place=.bak 's/a/b/' x.txt"
+rewritten = "sed-keep-eol --in-place=.bak 's/a/b/' x.txt"
+
+[[case]]
+name = "after-another-command"
+rule = "sample-rewrite"
+expect = "rewrite"
+command = "cd sub && sed -n 1p a.txt | head -n 1; sed -i 's/a/b/' b.txt"
+rewritten = "cd sub && sed -n 1p a.txt | head -n 1; sed-keep-eol -i 's/a/b/' b.txt"
+
+[[case]]
+name = "two-commands"
+rule = "sample-rewrite"
+expect = "rewrite"
+command = "sed -i s/a/b/ x\nsed -i s/c/d/ y"
+rewritten = "sed-keep-eol -i s/a/b/ x\nsed-keep-eol -i s/c/d/ y"
+contains = "2 か所"
+
+[[case]]
+name = "after-a-variable"
+rule = "sample-rewrite"
+expect = "rewrite"
+command = "LC_ALL=C sed -i s/a/b/ x"
+rewritten = "LC_ALL=C sed-keep-eol -i s/a/b/ x"
+
+[[case]]
+name = "in-a-group"
+rule = "sample-rewrite"
+expect = "rewrite"
+command = "{ sed -i s/a/b/ x; echo done; }"
+rewritten = "{ sed-keep-eol -i s/a/b/ x; echo done; }"
+
+[[case]]
+name = "japanese-around-it"
+rule = "sample-rewrite"
+expect = "rewrite"
+command = "echo '日本語' && sed -i 's/日本/英/' メモ.md"
+rewritten = "echo '日本語' && sed-keep-eol -i 's/日本/英/' メモ.md"
+
+[[case]]
+name = "to-stdout"
+rule = "sample-rewrite"
+expect = "quiet"
+command = "sed -n '1,5p' x.txt"
+
+[[case]]
+name = "option-text-in-a-pipe"
+rule = "sample-rewrite"
+expect = "quiet"
+command = "cat x | sed 's/-i/x/'"
+
+# What cannot be changed in place is stopped as deny-once stops it:
+# the first time, then a note.
+[[case]]
+name = "xargs"
+rule = "sample-rewrite"
+expect = "deny"
+command = "echo x | xargs sed -i s/a/b/"
+
+[[case]]
+name = "xargs-again"
+rule = "sample-rewrite"
+expect = "context"
+command = "echo x | xargs sed -i s/a/b/"
+
+[[case]]
+name = "find-exec"
+rule = "sample-rewrite"
+expect = "deny"
+command = "find . -name '*.md' -exec sed -i s/a/b/ {} +"
+
+[[case]]
+name = "wsl"
+rule = "sample-rewrite"
+expect = "deny"
+command = "wsl sed -i s/a/b/ x"
+
+[[case]]
+name = "ssh"
+rule = "sample-rewrite"
+expect = "deny"
+command = "ssh host 'cd d; sed -i s/a/b/ x'"
+
+[[case]]
+name = "sudo"
+rule = "sample-rewrite"
+expect = "deny"
+command = "sudo sed -i s/a/b/ x"
+
+[[case]]
+name = "timeout"
+rule = "sample-rewrite"
+expect = "deny"
+command = "timeout 5 sed -i s/a/b/ x"
+
+[[case]]
+name = "bash-c"
+rule = "sample-rewrite"
+expect = "deny"
+command = "bash -c 'sed -i s/a/b/ x'"
+
+[[case]]
+name = "substitution-in-quotes"
+rule = "sample-rewrite"
+expect = "deny"
+command = "echo \"$(sed -i s/a/b/ x)\""
+
+[[case]]
+name = "subshell"
+rule = "sample-rewrite"
+expect = "deny"
+command = "(cd d && sed -i s/a/b/ x)"
+
+[[case]]
+name = "continued-line"
+rule = "sample-rewrite"
+expect = "deny"
+command = "sed \\\n  -i s/a/b/ x"
+
+[[case]]
+name = "heredoc-body"
+rule = "sample-rewrite"
+expect = "deny"
+command = "cat <<'EOF'\nsed -i s/a/b/ x\nEOF"
+
+[[case]]
+name = "comment"
+rule = "sample-rewrite"
+expect = "deny"
+command = "# then sed -i s/a/b/ x\nls"
+
+[[case]]
+name = "one-that-cannot-be-changed-stops-all"
+rule = "sample-rewrite"
+expect = "deny"
+command = "sed -i s/a/b/ x; echo y | xargs sed -i s/a/b/"
+
+[[case]]
+name = "quoted-name-is-not-what-the-pattern-finds"
+rule = "sample-rewrite"
+expect = "quiet"
+command = "\"sed\" -i s/a/b/ x"
+
+[[case]]
+name = "powershell-is-not-matched-by-tools"
+rule = "sample-rewrite"
+expect = "quiet"
+input = { tool_name = "PowerShell", tool_input = { command = "sed -i s/a/b/ x" } }

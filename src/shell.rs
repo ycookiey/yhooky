@@ -416,10 +416,22 @@ pub fn unquoted_in(text: &str, dialect: Dialect) -> String {
 /// words removed (found with quotes and substitutions blanked, so
 /// `out=$(git push)` stays whole); empty when nothing is left.
 fn clean(part: &str, dialect: Dialect) -> String {
+    clean_at(part, dialect).0
+}
+
+/// What [`clean`] gives, and where it starts in `part`: Some only when it
+/// is a slice of `part` as written (no continued lines joined) and what was
+/// taken off before it only sets up this shell's own command (`VAR=value`,
+/// `(`, `{`, `then`, `do`, `else`). A command another program starts
+/// (`sudo`, `timeout`, `wsl`, `time`, ...) has no place: its first word is
+/// not a command this shell runs by that name.
+fn clean_at(part: &str, dialect: Dialect) -> (String, Option<usize>) {
     let joined = match dialect {
         Dialect::Bash => part.replace("\\\r\n", " ").replace("\\\n", " "),
         Dialect::PowerShell => part.replace("`\r\n", " ").replace("`\n", " "),
     };
+    let as_written = joined == part;
+    let lead = joined.len() - joined.trim_start().len();
     let part = joined.trim().trim_end_matches('&').trim_end();
     let blanked = blank(part, &spans(part, dialect, true), true);
     static RUNNER: LazyLock<Regex> = LazyLock::new(|| {
@@ -431,6 +443,9 @@ fn clean(part: &str, dialect: Dialect) -> String {
     });
     static CHANGES_FOLDER: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^(cd|pushd|Set-Location)(\s|$)").unwrap());
+    static SETUP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:[({]\s*|[A-Za-z_][A-Za-z0-9_]*=\S*\s+|then\s+|do\s+|else\s+)*$").unwrap()
+    });
     let mut from = 0;
     let mut runner = false;
     while let Some(m) = PREFIX.find(&blanked[from..]) {
@@ -447,9 +462,11 @@ fn clean(part: &str, dialect: Dialect) -> String {
     let rest = &part[from..];
     // `sudo cd x` starts a program, not this shell's `cd`: kept as written.
     if runner && CHANGES_FOLDER.is_match(rest) {
-        return part.to_string();
+        return (part.to_string(), None);
     }
-    rest.to_string()
+    let at =
+        (as_written && !rest.is_empty() && SETUP.is_match(&blanked[..from])).then_some(lead + from);
+    (rest.to_string(), at)
 }
 
 /// The heredoc whose `<<` is at `i`, as `<<(-?)\s*(['"\\]?)(\w+)\2?` reads
@@ -716,9 +733,40 @@ pub struct Run {
     /// The lists it is in, outermost first: each subshell, substitution
     /// and shell started inside opens one.
     scope: Vec<u32>,
+    /// Where `text` starts in the command read, when it is the same text
+    /// there (see [`Run::at`]).
+    at: Option<usize>,
+    /// The bodies of the heredocs this command opens.
+    heredocs: Vec<Heredoc>,
+}
+
+/// The body of a heredoc a command opens.
+#[derive(Clone, Debug)]
+pub struct Heredoc {
+    /// The lines of the body, joined by `\n` (no line end after the last).
+    pub text: String,
+    /// False when bash may not read the body where it is taken from
+    /// (a heredoc opened on a line that a `$(…)` goes on over).
+    pub sure: bool,
 }
 
 impl Run {
+    /// The byte offset in the command given to [`runs_of`] where `text`
+    /// starts, so that the command's first word can be changed in place.
+    /// None unless that is sure: the command is one the shell reads at the
+    /// top level of the text (not in a quote, substitution, subshell or
+    /// shell started inside, not after `sudo`, `timeout`, `wsl`, ... which
+    /// give another program the command), `text` is found there as it is
+    /// and its first word is not in quotes, a comment or a heredoc body.
+    pub fn at(&self) -> Option<usize> {
+        self.at
+    }
+
+    /// The bodies of the heredocs this command opens, in order.
+    pub fn heredocs(&self) -> &[Heredoc] {
+        &self.heredocs
+    }
+
     /// Whether what this command does to the shell (a `cd`) reaches
     /// `later`: it runs in the list `later` runs in, or one holding it.
     pub fn reaches(&self, later: &Run) -> bool {
@@ -822,6 +870,11 @@ struct Parser<'a> {
     odd_comments: bool,
     /// What [`Parser::parse`] gave.
     runs: Vec<Run>,
+    /// Whether this reads a whole command (see [`Parser::at_is_sure`]).
+    positions: bool,
+    /// The text with quotes and comments blanked, made when a position is
+    /// checked.
+    unquoted: std::cell::OnceCell<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -852,6 +905,8 @@ impl<'a> Parser<'a> {
             output_moved: false,
             odd_comments: false,
             runs: Vec::new(),
+            positions: false,
+            unquoted: std::cell::OnceCell::new(),
         }
     }
 
@@ -865,7 +920,9 @@ impl<'a> Parser<'a> {
     /// A parser for a whole command.
     fn root(text: &'a str, dialect: Dialect, shells: usize) -> Self {
         let budget = text.len().saturating_mul(REREAD).max(1 << 16);
-        Parser::new(text, dialect, 0, shells, std::rc::Rc::new(budget.into()))
+        let mut parser = Parser::new(text, dialect, 0, shells, std::rc::Rc::new(budget.into()));
+        parser.positions = true;
+        parser
     }
 
     fn new_part(&mut self) -> usize {
@@ -882,6 +939,29 @@ impl<'a> Parser<'a> {
 
     fn peek(&self, i: usize) -> Option<u8> {
         self.bytes.get(i).copied()
+    }
+
+    /// Whether a command read as `part` starts at `at` in the text, as a
+    /// word the shell sees outside quotes, comments and heredoc bodies. Only
+    /// the parser of a whole command says so: what a shell started inside
+    /// reads is another text, and its offsets mean nothing in this one.
+    fn at_is_sure(&self, at: usize, part: &str) -> bool {
+        if !self.positions
+            || self.dialect != Dialect::Bash
+            || !self
+                .text
+                .get(at..)
+                .is_some_and(|rest| rest.starts_with(part))
+        {
+            return false;
+        }
+        let word_end = part.find(char::is_whitespace).unwrap_or(part.len());
+        let unquoted = self
+            .unquoted
+            .get_or_init(|| unquoted_in(self.text, self.dialect));
+        unquoted.get(at..at + word_end) == Some(&part[..word_end])
+            && !self.comments.iter().any(|(s, e)| (*s..*e).contains(&at))
+            && !self.bodies.iter().any(|b| (b.start..b.end).contains(&at))
     }
 
     /// The text from `start` to `end` without the heredoc bodies in it.
@@ -936,7 +1016,12 @@ impl<'a> Parser<'a> {
     /// the next.
     fn finish(&mut self, list: &mut List, end: usize, scope: &[u32], pipe: bool) {
         let raw = self.without_bodies(list.start, end);
-        let part = clean(&raw, self.dialect);
+        let (part, offset) = clean_at(&raw, self.dialect);
+        // Where the command starts in the text, when `raw` is the text
+        // itself (no heredoc body taken out of it).
+        let at = offset
+            .filter(|_| raw.len() == end - list.start)
+            .map(|offset| list.start + offset);
         // A function's body (`f() { cd x; }`) runs only when it is called,
         // so it gets a scope of its own.
         let opens = raw.trim_start().starts_with('{');
@@ -976,10 +1061,13 @@ impl<'a> Parser<'a> {
         }
         if !part.is_empty() && !closes {
             let index = self.entries.len();
+            let at = at.filter(|at| scope.is_empty() && self.at_is_sure(*at, &part));
             self.entries.push(Entry {
                 run: Run {
                     text: part.clone(),
                     scope: scope.to_vec(),
+                    at,
+                    heredocs: Vec::new(),
                 },
                 piped_into: None,
             });
@@ -1496,6 +1584,14 @@ impl<'a> Parser<'a> {
     fn parse(&mut self, scope: &[u32]) -> Vec<Run> {
         self.list(scope, None, 0);
         self.checks.set(self.text.len().max(1 << 12));
+        for body in &self.bodies {
+            if let Some(owner) = self.parts[body.owner] {
+                self.entries[owner].run.heredocs.push(Heredoc {
+                    text: body.text.clone(),
+                    sure: !body.uncertain,
+                });
+            }
+        }
         let evals = self.entries.iter().any(|e| EVALS.is_match(&e.run.text));
         let mut inserts: Vec<(usize, Vec<Run>)> = Vec::new();
         for i in 0..self.bodies.len() {
@@ -1900,6 +1996,8 @@ fn whole(text: &str, scope: Vec<u32>) -> Run {
     Run {
         text: text.replace(['\'', '"', '`'], " "),
         scope,
+        at: None,
+        heredocs: Vec::new(),
     }
 }
 
@@ -2259,6 +2357,54 @@ mod tests {
         let _ = commands(&open);
     }
 
+    #[test]
+    fn gives_a_command_its_place_only_when_sure() {
+        let at = |command: &str| -> Vec<Option<usize>> {
+            runs_of(command, Dialect::Bash)
+                .iter()
+                .map(Run::at)
+                .collect()
+        };
+        assert_eq!(at("sed -i x f"), [Some(0)]);
+        assert_eq!(at("cd d && sed -i x f | cat"), [Some(0), Some(8), Some(21)]);
+        assert_eq!(at("  A=1 B=2 sed -i x"), [Some(10)]);
+        assert_eq!(at("echo a; { sed -i x; }"), [Some(0), Some(10)]);
+        assert_eq!(at("a\nsed x\\\n  y"), [Some(0), None]);
+        assert_eq!(at("日本 && sed x"), [Some(0), Some(10)]);
+        // The command another program starts has no place.
+        for command in [
+            "wsl sed x",
+            "sudo sed x",
+            "timeout 5 sed x",
+            "time sed x",
+            "env A=1 sed x",
+        ] {
+            assert_eq!(at(command), [None], "{command}");
+        }
+        // Not read at the top level of this text.
+        assert_eq!(at("(sed x)"), [None]);
+        let function = at("f() { sed x; }");
+        assert_eq!(function.last(), Some(&None), "{function:?}");
+        for command in ["bash -c 'sed x'", "echo \"$(sed x)\"", "echo `sed x`"] {
+            let runs = runs_of(command, Dialect::Bash);
+            assert_eq!(runs.len(), 2, "{command}");
+            for run in runs {
+                // The outer command is read here; the inner one is not.
+                let inner = run.text.starts_with("sed");
+                assert_eq!(run.at().is_none(), inner, "{command}: {run:?}");
+            }
+        }
+        // After a heredoc, a comment and a continued line.
+        let command = "cat <<'EOF'\nsed y\nEOF\n# sed z\nsed -i x";
+        assert_eq!(at(command), [Some(0), Some(command.rfind("sed").unwrap())]);
+        // A shell command's own heredocs, with their bodies.
+        let runs = runs_of("python - <<'EOF'\n\n  \nEOF", Dialect::Bash);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].heredocs().len(), 1);
+        assert_eq!(runs[0].heredocs()[0].text.trim(), "");
+        assert!(runs[0].heredocs()[0].sure);
+    }
+
     /// Small random inputs never panic, and blanking keeps the length.
     #[test]
     fn survives_random_input() {
@@ -2280,6 +2426,12 @@ mod tests {
                 .map(|_| atoms[(next() % atoms.len() as u64) as usize])
                 .collect();
             let _ = commands(&text);
+            // A run with a position starts there, as written.
+            for run in runs_of(&text, Dialect::Bash) {
+                if let Some(at) = run.at() {
+                    assert!(text.get(at..).is_some_and(|t| t.starts_with(&run.text)));
+                }
+            }
             let _ = commands_in(&text, Dialect::PowerShell);
             let _ = split_heredocs(&text);
             assert_eq!(unquoted(&text).len(), text.len(), "{text:?}");

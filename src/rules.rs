@@ -12,8 +12,9 @@ use serde::Deserialize;
 
 use crate::input::Input;
 use crate::once;
-use crate::output::{Finding, Kind};
+use crate::output::{Edit, Finding, Kind, apply_edits};
 use crate::repo;
+use crate::shell::{self, Dialect};
 use crate::text::{any_line, comparable_path};
 
 #[derive(Deserialize, Default)]
@@ -60,8 +61,18 @@ pub struct RuleDef {
     pub repo_dir_in_env: Option<String>,
     /// A pattern the `origin` URL of that folder must match.
     pub repo_remote: Option<String>,
-    /// context, context-once, deny, deny-once or block.
+    /// context, context-once, deny, deny-once, block or rewrite-command.
+    ///
+    /// `rewrite-command` changes the name of a command in place instead of
+    /// stopping the call (see `rewrite`). Its `all` and `none` are matched
+    /// against one command at a time, as the shell runs it (src/shell.rs),
+    /// not against the whole text. A command the rule finds but that cannot
+    /// be changed in place (in quotes, after `xargs`, `sudo`, `wsl`, ...,
+    /// in a shell started inside, or in PowerShell) is treated as `deny-once`
+    /// treats it, with this rule's `message`.
     pub action: String,
+    /// For rewrite-command: the command's name and what it becomes.
+    pub rewrite: Option<RewriteDef>,
     /// For context-once and deny-once, what counts as meeting the rule
     /// again: `value` (the default), the same session and text read from
     /// `fields`; `session`, the same session whatever the text.
@@ -71,6 +82,17 @@ pub struct RuleDef {
     pub message: String,
     /// Of the rules sharing a group, only the first that matches counts.
     pub group: Option<String>,
+}
+
+/// What a rewrite-command rule changes: the command word `from` becomes
+/// `to`, nothing else in the command.
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct RewriteDef {
+    pub from: String,
+    pub to: String,
+    /// Added to the note that says the command was changed.
+    pub note: Option<String>,
 }
 
 /// A condition on other fields than the rule's own `fields`: a rule that
@@ -219,22 +241,50 @@ fn check(rule: &RuleDef) -> Result<(), String> {
         if per != "value" && per != "session" {
             return Err(format!("unknown once_per {per}"));
         }
-        if !rule.action.ends_with("-once") {
+        if !rule.action.ends_with("-once") && rule.action != REWRITE {
             return Err(format!(
-                "once_per needs action context-once or deny-once (got {})",
+                "once_per needs action context-once, deny-once or rewrite-command (got {})",
                 rule.action
             ));
         }
     }
+    match (&rule.rewrite, rule.action == REWRITE) {
+        (Some(rewrite), true) => {
+            let word = |w: &str| {
+                !w.is_empty()
+                    && w.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '+' | '-'))
+                    && !w.starts_with('-')
+            };
+            if !word(&rewrite.from) || !word(&rewrite.to) {
+                return Err("rewrite: from and to must each be one command name".into());
+            }
+            if rule.all.is_empty() {
+                return Err("rewrite-command needs patterns in all".into());
+            }
+            if rule.fields != ["tool_input.command"] || !rule.transform.is_empty() {
+                return Err(
+                    "rewrite-command reads the command only: fields = [\"tool_input.command\"], no transform"
+                        .into(),
+                );
+            }
+        }
+        (None, true) => return Err("rewrite-command needs rewrite = { from, to }".into()),
+        (Some(_), false) => return Err("rewrite needs action rewrite-command".into()),
+        (None, false) => {}
+    }
     Ok(())
 }
+
+const REWRITE: &str = "rewrite-command";
 
 fn kind(action: &str) -> Option<Kind> {
     match action {
         // context-once adds the note only the first time (see `evaluate`).
         "context" | "context-once" => Some(Kind::Context),
-        // Deny the first time, a note after (see `evaluate`).
-        "deny" | "deny-once" => Some(Kind::Deny),
+        // Deny the first time, a note after (see `evaluate`). A command that
+        // rewrite-command cannot change in place is treated so.
+        "deny" | "deny-once" | REWRITE => Some(Kind::Deny),
         "block" => Some(Kind::Block),
         _ => None,
     }
@@ -305,7 +355,15 @@ fn evaluate(rule: &RuleDef, input: &Input, repo: &Repo) -> Option<Finding> {
         }
     }
     let text = read(input, &rule.fields, &rule.transform);
-    if !holds(&rule.all, &rule.none, &text) {
+    let plan = rule
+        .rewrite
+        .as_ref()
+        .map(|rewrite| plan_rewrite(rule, rewrite, input, &text));
+    let found = match &plan {
+        Some(plan) => *plan != Plan::Miss,
+        None => holds(&rule.all, &rule.none, &text),
+    };
+    if !found {
         return None;
     }
     for also in &rule.also {
@@ -342,6 +400,17 @@ fn evaluate(rule: &RuleDef, input: &Input, repo: &Repo) -> Option<Finding> {
         message = message.replace("{repo_dir}", repo.dir(input));
     }
     message = message.replace("{repo_name}", &repo_name);
+    if let (Some(Plan::Edits(edits)), Some(rewrite)) = (plan, &rule.rewrite) {
+        let note = format!(
+            "コマンドの `{}` {} か所を `{}` に書き換えて実行した。{} [{}]",
+            rewrite.from,
+            edits.len(),
+            rewrite.to,
+            rewrite.note.as_deref().unwrap_or(""),
+            rule.id
+        );
+        return Some(Finding::rewrite(&rule.id, note, edits));
+    }
     if rule.action == "context-once" {
         // A reminder repeated on every matching call takes room in Claude's
         // context window each time; reading it once per session and text (or
@@ -352,7 +421,7 @@ fn evaluate(rule: &RuleDef, input: &Input, repo: &Repo) -> Option<Finding> {
     // A note reaches Claude only with the tool's result, so a rule about
     // something that cannot be taken back (a message sent) stops the first
     // call instead, and lets the same call through when sent again.
-    if rule.action == "deny-once" {
+    if rule.action == "deny-once" || rule.action == REWRITE {
         return Some(if first_meeting(rule, input, &text) {
             Finding::new(
                 &rule.id,
@@ -366,6 +435,62 @@ fn evaluate(rule: &RuleDef, input: &Input, repo: &Repo) -> Option<Finding> {
         });
     }
     Some(Finding::new(&rule.id, kind(&rule.action)?, message))
+}
+
+/// What a rewrite-command rule finds in a command.
+#[derive(Debug, PartialEq)]
+enum Plan {
+    /// Nothing the rule is about.
+    Miss,
+    /// Found, but not where the command's name can be changed.
+    Unchanged,
+    /// Found, and these changes make it as the rule wants.
+    Edits(Vec<Edit>),
+}
+
+/// Matches the rule's patterns against each command the shell runs in
+/// `text`, and plans the change of each one found. Every doubt makes the
+/// plan [`Plan::Unchanged`], which is stopped as `deny-once` stops: a
+/// command found that is not the rule's own word at a place the shell
+/// reads it (`xargs sed -i`, `wsl sed -i`, a quote, a shell started inside),
+/// and a match left in the whole command once the changes are made.
+fn plan_rewrite(rule: &RuleDef, rewrite: &RewriteDef, input: &Input, text: &str) -> Plan {
+    let by_text = || {
+        if holds(&rule.all, &rule.none, text) {
+            Plan::Unchanged
+        } else {
+            Plan::Miss
+        }
+    };
+    // PowerShell is read by other rules than the shell's, and its commands
+    // are not renamed here.
+    if input.tool() == "PowerShell" || !text.contains(&rewrite.from) {
+        return by_text();
+    }
+    let runs = shell::runs_of(text, Dialect::Bash);
+    let mut edits = Vec::new();
+    for run in &runs {
+        if !holds(&rule.all, &rule.none, &run.text) {
+            continue;
+        }
+        match run.at() {
+            Some(at) if run.text.split_whitespace().next() == Some(rewrite.from.as_str()) => edits
+                .push(Edit {
+                    start: at,
+                    end: at + rewrite.from.len(),
+                    expect: rewrite.from.clone(),
+                    with: rewrite.to.clone(),
+                }),
+            _ => return Plan::Unchanged,
+        }
+    }
+    if edits.is_empty() {
+        return by_text();
+    }
+    match apply_edits(text, &edits) {
+        Some(changed) if !holds(&rule.all, &rule.none, &changed) => Plan::Edits(edits),
+        _ => Plan::Unchanged,
+    }
 }
 
 fn squeeze_slashes(text: &str) -> String {
@@ -397,6 +522,7 @@ mod tests {
             repo_dir_in_env: None,
             repo_remote: None,
             action: action.into(),
+            rewrite: None,
             once_per: once_per.map(String::from),
             message: "m".into(),
             group: None,
@@ -410,6 +536,36 @@ mod tests {
         assert!(check(&rule("deny-once", Some("session"))).is_ok());
         assert!(check(&rule("deny-once", Some("turn"))).is_err());
         assert!(check(&rule("context", Some("session"))).is_err());
+    }
+
+    #[test]
+    fn rewrite_is_checked() {
+        fn with(from: &str, to: &str, edit: fn(&mut RuleDef)) -> Result<(), String> {
+            let mut r = rule("rewrite-command", None);
+            r.fields = vec!["tool_input.command".into()];
+            r.all = vec!["sed".into()];
+            r.rewrite = Some(RewriteDef {
+                from: from.into(),
+                to: to.into(),
+                note: None,
+            });
+            edit(&mut r);
+            check(&r)
+        }
+        assert!(with("sed", "sed-keep-eol", |_| {}).is_ok());
+        assert!(
+            with("sed", "sed-keep-eol", |r| r.once_per =
+                Some("session".into()))
+            .is_ok()
+        );
+        assert!(with("sed", "sed keep", |_| {}).is_err());
+        assert!(with("", "x", |_| {}).is_err());
+        assert!(with("-sed", "x", |_| {}).is_err());
+        assert!(with("sed", "x", |r| r.rewrite = None).is_err());
+        assert!(with("sed", "x", |r| r.fields = vec!["tool_input.text".into()]).is_err());
+        assert!(with("sed", "x", |r| r.transform = vec!["slashes".into()]).is_err());
+        assert!(with("sed", "x", |r| r.all.clear()).is_err());
+        assert!(with("sed", "x", |r| r.action = "deny-once".into()).is_err());
     }
 
     fn also(fields: &[&str], all: &[&str], none: &[&str], transform: &[&str]) -> AlsoDef {

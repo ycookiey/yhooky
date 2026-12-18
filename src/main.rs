@@ -24,7 +24,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use yhooky::input::Input;
-use yhooky::output::{Kind, answer, name_refusals};
+use yhooky::output::{Kind, answer_for, name_refusals};
 use yhooky::rules::Rules;
 use yhooky::{builtin, findings, findings_within, log, rule_dirs, time_limit, unfinished_note};
 
@@ -74,7 +74,7 @@ fn hook() {
     // Printed only once every rule has run or the time is up, so a failure
     // cannot leave half an answer. A check still running ends with the
     // process.
-    if let Some(out) = answer(&input.event(), &found) {
+    if let Some(out) = answer_for(&input, &found) {
         yhooky::outln!("{out}");
     }
 }

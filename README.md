@@ -98,7 +98,7 @@ tools = '^Bash$'                     # regular expression the tool name must mat
 fields = ["tool_input.command"]      # fields to read (dot-separated); the first that is not empty
 all = ['(^|\s)git\s+push(\s|$)']     # each must match some line
 none = ['--dry-run']                 # none may match any line
-action = "context"                   # context (add a note), context-once (add the note once per session and value read from fields; sent again, it adds nothing; see `once_per`), deny (stop), deny-once (stop once per session and value read from fields; sent again, it only adds the note; see `once_per`), block (stop at Stop)
+action = "context"                   # context (add a note), context-once (add the note once per session and value read from fields; sent again, it adds nothing; see `once_per`), deny (stop), deny-once (stop once per session and value read from fields; sent again, it only adds the note; see `once_per`), block (stop at Stop), rewrite-command (change the command's name in place; see "Rewriting a command")
 message = '''Did you run the same checks as CI before pushing?'''
 ```
 
@@ -122,6 +122,28 @@ Regular expressions are Rust regex. As with `grep -E` in shell hooks, they are m
 When several rules match, the call is stopped if any of them stops it, with the reasons joined; notes to add are joined as well.
 
 A reason for stopping a call, or for keeping Claude from stopping, ends with the name of the built-in check, or the `id` of the rule, in brackets (`[rm-junction-guard]`), so a finding that is wrong can be reported by that name. The first such reason of a session also adds one line (in Japanese) that asks Claude, when a finding is wrong, to follow it anyway, say so in one line with the name and the reason, and propose fixing or removing the rule at a break in the work. The reason is to come from the rule's definition (its rule file, or for a built-in check its source in [src/builtin](https://github.com/ycookiey/yhooky/tree/main/src/builtin)), not from a guess. Notes are not named. Which sessions have had the line is kept under `$YHOOKY_REFUSAL_NOTE_STATE_DIR`, else `claude-yhooky-refusal-note` in the system temporary folder.
+
+### Rewriting a command
+
+A rule with `action = "rewrite-command"` changes the name of a command in place instead of stopping the call, for a command whose fix is always the same (a drop-in replacement that takes the same arguments):
+
+```toml
+[[rule]]
+id = "inplace-edit"
+event = "PreToolUse"
+tools = '^Bash$'
+fields = ["tool_input.command"]       # the command only; no `transform`
+all = ['(^|[[:space:];&|(])sed[[:space:]]+([^|;&]*[[:space:]])?(-[A-Za-z]*i|--in-place)']
+action = "rewrite-command"
+rewrite = { from = "sed", to = "sed-keep-eol", note = "Line ends are kept." }
+message = '''Use sed-keep-eol instead of sed -i.'''
+```
+
+- `all` and `none` are matched against one command at a time, as the shell runs it (see "How commands are read"), not against the whole text, so another command's `sed -n` is not taken in.
+- Only the command's name, `from`, is replaced by `to`; every other character of the command stays. The hook answers with `hookSpecificOutput.updatedInput` (the tool's whole input with the command changed) and an `additionalContext` that says what was changed. It adds no `permissionDecision`, so the call goes through the permission flow as it would have.
+- The name is changed only where the shell reads a command at the top level of the text. A command the rule finds anywhere else (in quotes, a heredoc body or a comment; after `xargs`, `find -exec`, `ssh`, `sudo`, `timeout`, `time` or `wsl`; in a subshell, a substitution or a shell started inside; after a continued line; or in PowerShell) is not changed, and the rule acts as `deny-once` with its `message`. So does a call where `all` still matches the rewritten command.
+- If any rule stops the call, nothing is rewritten and the notes of the rewrites are left out. Rewrites that overlap stop the call.
+- `once_per` applies to the `deny-once` fallback.
 
 ### Built-in checks
 

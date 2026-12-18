@@ -1,0 +1,10 @@
+# A sample rule for the rewrite-command action (cases in tests/rules/tests/rewrite-command.toml).
+[[rule]]
+id = "sample-rewrite"
+event = "PreToolUse"
+tools = '^Bash$'
+fields = ["tool_input.command"]
+all = ['(^|[[:space:];&|(])sed[[:space:]]+([^|;&]*[[:space:]])?(-[A-Za-z]*i|--in-place)']
+action = "rewrite-command"
+rewrite = { from = "sed", to = "sed-keep-eol", note = "改行は維持される。" }
+message = '''見本の規則に当たった。'''

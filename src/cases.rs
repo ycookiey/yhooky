@@ -16,8 +16,9 @@
 //! [[case]]
 //! name = "push"
 //! rule = "push-check-reminder"
-//! expect = "context"      # quiet, context, deny or block
+//! expect = "context"      # quiet, context, deny, block or rewrite
 //! command = "git push"    # the Bash command (tool_input.command)
+//! rewritten = "git push"  # for rewrite: the command after the changes
 //! input = { tool_name = "Edit", tool_input = { file_path = "a.md" } }  # merged over the default input
 //! contains = "push前"      # text the message must hold
 //! excludes = "push後"      # text no message may hold
@@ -67,6 +68,8 @@ struct Case {
     rule: String,
     expect: String,
     command: Option<String>,
+    /// For `expect = "rewrite"`: the command the call is changed to.
+    rewritten: Option<String>,
     input: Option<toml::Value>,
     contains: Option<String>,
     excludes: Option<String>,
@@ -220,15 +223,24 @@ pub fn run(file: &Path) -> Result<usize, String> {
             .into_iter()
             .filter(|f| f.rule == case.rule)
             .collect();
-        let got = match found.first().map(|f| f.kind) {
+        let got = match found.first() {
             None => "quiet",
-            Some(Kind::Context) => "context",
-            Some(Kind::Deny) => "deny",
-            Some(Kind::Block) => "block",
+            Some(f) if !f.edits.is_empty() => "rewrite",
+            Some(f) => match f.kind {
+                Kind::Context => "context",
+                Kind::Deny => "deny",
+                Kind::Block => "block",
+            },
         };
         let has = |text: &String| found.iter().any(|f| f.message.contains(&fill_text(text)));
-        let holds =
-            case.contains.as_ref().is_none_or(has) && !case.excludes.as_ref().is_some_and(has);
+        let edits: Vec<_> = found.iter().flat_map(|f| f.edits.clone()).collect();
+        let rewritten_ok = case.rewritten.as_ref().is_none_or(|want| {
+            crate::output::apply_edits(&parsed.command(), &edits).as_deref()
+                == Some(fill_text(want).as_str())
+        });
+        let holds = case.contains.as_ref().is_none_or(has)
+            && !case.excludes.as_ref().is_some_and(has)
+            && rewritten_ok;
         if got == case.expect && holds {
             crate::outln!("OK {got:<7} {}", case.name);
         } else {
