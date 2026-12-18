@@ -171,7 +171,12 @@ pub fn work_dir_in(
 /// that reach it, from `cwd`, as in [`work_dir_in`], then a `git -C <dir>`
 /// at the start of the command itself.
 pub fn parts_with_dirs(command: &str, cwd: &str) -> Vec<(String, String)> {
-    let runs = crate::shell::runs_of(command, Dialect::Bash);
+    parts_with_dirs_in(command, cwd, Dialect::Bash)
+}
+
+/// [`parts_with_dirs`] for a command of `dialect`.
+pub fn parts_with_dirs_in(command: &str, cwd: &str, dialect: Dialect) -> Vec<(String, String)> {
+    let runs = crate::shell::runs_of(command, dialect);
     // The folder each open list has reached, outermost first: a list the
     // reading has left is not entered again, so it is dropped.
     let mut reached: Vec<(&Run, String)> = Vec::new();

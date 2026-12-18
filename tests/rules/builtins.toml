@@ -19,4 +19,5 @@ builtins = [
   "private-word-guard",
   "heredoc-size-guard",
   "python-empty-heredoc-guard",
+  "commit-pathspec-guard",
 ]

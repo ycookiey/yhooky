@@ -1,0 +1,178 @@
+//! `git commit -- <path>` is let through only for files that are surely
+//! this session's own (or as in HEAD, or new).
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::json;
+use yhooky::builtin::commit_pathspec;
+use yhooky::builtin::stage_own_edit::mark_key;
+use yhooky::input::Input;
+use yhooky::output::{Finding, Kind};
+
+fn git(repo: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+fn top_of(repo: &Path) -> PathBuf {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .unwrap();
+    PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
+}
+
+struct Setup {
+    repo: PathBuf,
+    cwd: String,
+    session: String,
+}
+
+impl Setup {
+    fn input(&self, tool: &str, command: &str) -> Input {
+        let raw = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool,
+            "session_id": self.session,
+            "cwd": self.cwd,
+            "tool_input": { "command": command },
+        });
+        Input::parse(&raw.to_string()).unwrap()
+    }
+
+    fn commit(&self, command: &str) -> Vec<Finding> {
+        commit_pathspec::run(&self.input("Bash", command))
+    }
+
+    /// The own mark of `file`, as an Edit's PostToolUse leaves it.
+    fn mark_as_edited(&self, file: &str, text: &str) {
+        let key = mark_key(&top_of(&self.repo), file);
+        let mark = std::env::temp_dir()
+            .join("claude-stage-own-edit-reminder")
+            .join(&self.session)
+            .join(key);
+        std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+        std::fs::write(mark, sha1_smol::Sha1::from(text).digest().to_string()).unwrap();
+    }
+}
+
+#[test]
+fn lets_through_only_files_that_are_surely_the_sessions_own() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("r");
+    std::fs::create_dir_all(repo.join("sub")).unwrap();
+    git(&repo, &["init", "-q"]);
+    for file in ["head.md", "other.md", "own.md", "begun.md", "sub/in.md"] {
+        std::fs::write(repo.join(file), "one\n").unwrap();
+    }
+    git(
+        &repo,
+        &[
+            "add",
+            "head.md",
+            "other.md",
+            "own.md",
+            "begun.md",
+            "sub/in.md",
+        ],
+    );
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    for file in ["other.md", "own.md", "begun.md"] {
+        std::fs::write(repo.join(file), "two\n").unwrap();
+    }
+    std::fs::write(repo.join("new.md"), "new\n").unwrap();
+    let s = Setup {
+        cwd: repo.to_string_lossy().replace('\\', "/"),
+        repo: repo.clone(),
+        session: format!("commit-{}", std::process::id()),
+    };
+    s.mark_as_edited("own.md", "two\n");
+    s.mark_as_edited("begun.md", "two\n");
+    let store = repo.join(".git").join("stage-own-edit");
+    std::fs::create_dir_all(&store).unwrap();
+    std::fs::write(
+        store.join(sha1_smol::Sha1::from("begun.md").digest().to_string()),
+        "two\n",
+    )
+    .unwrap();
+
+    // Let through.
+    for command in [
+        "git commit -m x -- head.md",
+        "git commit -m x -- own.md",
+        "git commit -m x -- own.md head.md",
+        "git commit -m x -- new.md",
+        "git commit -m x -- sub/in.md",
+        "cd sub && git commit -m x -- in.md",
+        "git -C sub commit -m x -- in.md",
+        "git commit -m x",
+        "git commit -m 'x -- other.md'",
+        "git log -- other.md",
+        "echo git commit -- other.md",
+    ]
+    .iter()
+    {
+        assert!(s.commit(command).is_empty(), "{command}");
+    }
+
+    // Stopped the first time, a note after.
+    for (n, command) in [
+        "git commit -m x -- other.md",
+        "git commit -m x -- own.md other.md",
+        "git commit -m x -- begun.md",
+        "git commit -m x -- sub",
+        "git commit -m x -- '*.md'",
+        "git commit -m x -- missing.md",
+        "git commit -m x -- .",
+        "git commit -m x -- :(glob)*.md",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let first = s.commit(command);
+        assert_eq!(first.len(), 1, "{n} {command}");
+        assert!(matches!(first[0].kind, Kind::Deny), "{command}");
+        assert!(
+            first[0].message.contains("一度だけブロックした"),
+            "{command}"
+        );
+        let again = s.commit(command);
+        assert_eq!(again.len(), 1, "{command}");
+        assert!(matches!(again[0].kind, Kind::Context), "{command}");
+    }
+    // Another session is stopped for the same command.
+    let other = Setup {
+        session: format!("commit-other-{}", std::process::id()),
+        cwd: s.cwd.clone(),
+        repo: repo.clone(),
+    };
+    let stopped = other.commit("git commit -m x -- other.md");
+    assert!(matches!(stopped[0].kind, Kind::Deny));
+    // A file as this session's last edit left it, then changed again.
+    assert!(other.commit("git commit -m x -- own.md").len() == 1);
+    other.mark_as_edited("own.md", "two\n");
+    assert!(other.commit("git commit -m x -- own.md").is_empty());
+    std::fs::write(repo.join("own.md"), "two\nmore\n").unwrap();
+    let changed = Setup {
+        session: format!("commit-changed-{}", std::process::id()),
+        cwd: s.cwd.clone(),
+        repo: repo.clone(),
+    };
+    changed.mark_as_edited("own.md", "two\n");
+    assert_eq!(changed.commit("git commit -m x -- own.md").len(), 1);
+
+    // PowerShell is read as well.
+    let found = commit_pathspec::run(&s.input("PowerShell", "git commit -m x -- own.md"));
+    assert!(matches!(found[0].kind, Kind::Deny), "{found:?}");
+}
