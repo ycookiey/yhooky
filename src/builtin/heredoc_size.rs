@@ -9,11 +9,11 @@
 //! through. Which were stopped is kept as empty files in
 //! `$HEREDOC_GUARD_STATE_DIR`, else `<temp>/claude-heredoc-guard`.
 
-use super::backslash::split_heredocs;
 use crate::docs;
 use crate::input::Input;
 use crate::once;
 use crate::output::{Finding, Kind};
+use crate::shell::split_heredocs;
 
 const ID: &str = "heredoc-size-guard";
 

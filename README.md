@@ -89,7 +89,7 @@ Rules are read from the `*.toml` files in these folders, in this order (files wi
 
 ```toml
 # Built-in checks to run
-builtins = ["backslash-shrink-guard", "language-guard"]
+builtins = ["language-guard", "rm-junction-guard"]
 
 [[rule]]
 id = "push-check-reminder"
@@ -149,7 +149,6 @@ message = '''Use sed-keep-eol instead of sed -i.'''
 
 | Name | Event | What it does |
 |---|---|---|
-| `backslash-shrink-guard` | PreToolUse (Bash) | The Bash tool shrinks `\\` to `\`. Stops `\\` in a heredoc body or inside single quotes. For a command that passes an inline script (node -e, python -c, sed, awk, ...), stops `\\` once per session and command (sent again, it only notes it) |
 | `rm-junction-guard` | PreToolUse (Bash) | Stops `rm -r` on a folder that holds node_modules (it can delete through a junction) |
 | `askuser-label-guard` | PreToolUse (AskUserQuestion) | Stops when an option label does not start with an ID A, B, C, ..., or when an option of a question with a preview has a description (it is not shown). Asks for long explanations to go to a ysidepaney note |
 | `sendfile-to-ysidepaney` | PreToolUse (SendUserFile) | Puts images in ysidepaney. For videos (mp4, mov, webm, mkv, avi, m4v, wmv), opens their folder in Explorer with the file selected, keeps other windows from taking input while it opens, and minimizes it right after (Windows only; the window shows for a moment). Then stops SendUserFile. For files it could not place or open, and for other files, asks to send them again |

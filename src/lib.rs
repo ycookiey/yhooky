@@ -135,6 +135,7 @@ pub fn findings(input: &Input, rules: &Rules) -> Vec<Finding> {
     for name in &rules.builtins {
         match builtin::find(name) {
             Some(check) => found.extend(check(input)),
+            None if builtin::RETIRED.contains(&name.as_str()) => {}
             None => log(&format!("unknown builtin {name}")),
         }
     }
@@ -267,6 +268,7 @@ pub fn findings_within(input: &Arc<Input>, rules: &Arc<Rules>, limit: Duration) 
                 let input = Arc::clone(input);
                 jobs.push((name.clone(), Box::new(move || check(&input))));
             }
+            None if builtin::RETIRED.contains(&name.as_str()) => {}
             None => log(&format!("unknown builtin {name}")),
         }
     }

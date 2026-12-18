@@ -46,7 +46,6 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use super::avoid_words::Entry;
-use super::backslash::split_heredocs;
 #[cfg(test)]
 use super::post_push::runs;
 use super::public_writing::{dialect_of, gh_dir, public_repo_of_command};
@@ -54,6 +53,7 @@ use super::{morph, phrases};
 use crate::docs;
 use crate::input::Input;
 use crate::output::{Finding, Kind};
+use crate::shell::split_heredocs;
 use crate::text::windows_path;
 
 const ID: &str = "wago-verb-reminder";

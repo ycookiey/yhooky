@@ -99,13 +99,15 @@ fn check() -> ExitCode {
         rules.builtins.join(", ")
     );
     let mut bad = rules.problems.clone();
-    bad.extend(
-        rules
-            .builtins
-            .iter()
-            .filter(|n| builtin::find(n).is_none())
-            .map(|n| format!("unknown builtin {n}")),
-    );
+    for name in rules.builtins.iter().filter(|n| builtin::find(n).is_none()) {
+        if builtin::RETIRED.contains(&name.as_str()) {
+            yhooky::outln!(
+                "note: built-in check {name} no longer exists; it can be removed from the rule file"
+            );
+        } else {
+            bad.push(format!("unknown builtin {name}"));
+        }
+    }
     for problem in &bad {
         yhooky::outln!("problem: {problem}");
     }
