@@ -452,6 +452,17 @@ fn private_word_guard_stops_a_push_with_listed_words() {
     assert_eq!(push("git push").len(), 1, "another listed word");
 }
 
+/// The top of the repository at `repo`, as git prints it.
+fn top_of(repo: &Path) -> std::path::PathBuf {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .unwrap();
+    std::path::PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
+}
+
 #[test]
 fn git_add_own_check_stops_adding_a_file_with_changes_not_known_as_own() {
     use std::process::Command;
@@ -503,7 +514,10 @@ fn git_add_own_check_stops_adding_a_file_with_changes_not_known_as_own() {
     let own = std::env::temp_dir()
         .join("claude-stage-own-edit-reminder")
         .join(format!("add1-{}", std::process::id()))
-        .join(hash("mine.md"));
+        .join(yhooky::builtin::stage_own_edit::mark_key(
+            &top_of(repo),
+            "mine.md",
+        ));
     std::fs::create_dir_all(own.parent().unwrap()).unwrap();
     std::fs::write(&own, hash("two\n")).unwrap();
     assert!(
@@ -616,7 +630,10 @@ fn git_add_own_check_trusts_a_mark_only_while_the_file_is_as_last_edited() {
         std::env::temp_dir()
             .join("claude-stage-own-edit-reminder")
             .join(session(name))
-            .join(hash(file))
+            .join(yhooky::builtin::stage_own_edit::mark_key(
+                &top_of(repo),
+                file,
+            ))
     };
     let edit = |event: &str, tool: &str, file: &str, name: &str| {
         let raw = serde_json::json!({

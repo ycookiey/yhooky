@@ -1,5 +1,5 @@
-//! stage-own-edit-reminder (PreToolUse, Edit|Write; PostToolUse,
-//! Edit|Write|MultiEdit).
+//! stage-own-edit-reminder (PreToolUse, Edit|Write|Bash; PostToolUse,
+//! Edit|Write|MultiEdit|Bash). What a Bash call changes is in `shell_edits`.
 //!
 //! Editing a file that already has uncommitted changes (another session's
 //! or tool's) leaves no way to commit only this edit later, unless a copy
@@ -42,10 +42,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use super::shell_edits;
 use crate::docs;
 use crate::input::Input;
 use crate::output::{Finding, Kind};
-use crate::text::windows_path;
+use crate::text::{comparable_path, windows_path};
 
 const ID: &str = "stage-own-edit-reminder";
 
@@ -68,6 +69,18 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> Option<String> {
 /// of its path from the repository's top.
 pub(crate) fn path_hash(rel: &str) -> String {
     sha1_smol::Sha1::from(rel.as_bytes()).digest().to_string()
+}
+
+/// The key a file's own mark is kept under: the sha1 of the repository's
+/// top and the file's path from it. Not the path alone (as the copy is
+/// kept, in the repository itself): the marks of a session are all in one
+/// folder, and a file of the same path in another repository is not this
+/// one. A mark made before the top was part of the key is not read.
+pub fn mark_key(top: &Path, rel: &str) -> String {
+    path_hash(&format!(
+        "{}\n{rel}",
+        comparable_path(&top.to_string_lossy())
+    ))
 }
 
 /// The session's id, or "none" when the hook was not given one.
@@ -124,7 +137,7 @@ pub(crate) fn content_hash(path: &Path) -> Option<String> {
 /// when the session's first edit of the file was stopped for changes
 /// already in it or went through on a `begin` copy. The mark stays so for
 /// the rest of the session.
-const CHANGED: &str = "changed";
+pub(crate) const CHANGED: &str = "changed";
 
 /// Whether the file at `path` is as this session's last Edit, Write or
 /// MultiEdit left it, by the hash its own mark recorded. A mark without a
@@ -215,7 +228,13 @@ fn record_edit(input: &Input) {
     let Some(rel) = tracked_rel(&path) else {
         return;
     };
-    let mark = own_mark(input, &path_hash(&rel));
+    let Some(top) = path
+        .parent()
+        .and_then(|dir| git(dir, &["rev-parse", "--show-toplevel"]))
+    else {
+        return;
+    };
+    let mark = own_mark(input, &mark_key(Path::new(&top), &rel));
     if !mark.is_file() {
         return;
     }
@@ -232,6 +251,14 @@ pub fn run(input: &Input) -> Vec<Finding> {
     match input.event().as_str() {
         "PostToolUse" if matches!(tool.as_str(), "Edit" | "Write" | "MultiEdit") => {
             record_edit(input);
+            return Vec::new();
+        }
+        "PreToolUse" if tool == "Bash" => {
+            shell_edits::before(input);
+            return Vec::new();
+        }
+        "PostToolUse" | "PostToolUseFailure" if tool == "Bash" => {
+            shell_edits::after(input);
             return Vec::new();
         }
         "PreToolUse" if tool == "Edit" || tool == "Write" => {}
@@ -251,7 +278,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
     };
     let top = PathBuf::from(&top);
     let hash = path_hash(&rel);
-    let mark = own_mark(input, &hash);
+    let mark = own_mark(input, &mark_key(&top, &rel));
     let remember = |content: &str| {
         mark.parent()
             .is_some_and(|parent| fs::create_dir_all(parent).is_ok())

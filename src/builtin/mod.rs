@@ -29,6 +29,7 @@ pub mod push_check;
 pub mod python_empty_heredoc;
 pub mod rm_junction;
 pub mod sendfile;
+pub(crate) mod shell_edits;
 pub mod stage_own_edit;
 pub mod turn_state;
 pub mod wago;

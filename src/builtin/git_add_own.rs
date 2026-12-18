@@ -27,7 +27,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::stage_own_edit::{
-    as_last_edited, copy_in, copy_store, git, own_mark, path_hash, session, tracked_rel, unchanged,
+    as_last_edited, copy_in, copy_store, git, mark_key, own_mark, path_hash, session, tracked_rel,
+    unchanged,
 };
 use crate::docs;
 use crate::input::Input;
@@ -38,7 +39,7 @@ use crate::text::windows_path;
 const ID: &str = "git-add-own-check";
 
 /// The words of a command, split at spaces outside quotes, quotes taken off.
-fn words(head: &str) -> Vec<String> {
+pub(crate) fn words(head: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut word = String::new();
     let mut quote = None;
@@ -102,7 +103,7 @@ fn added_paths(head: &str) -> Vec<String> {
 
 /// A file a `git add` names, as a full path. None for a folder, a glob or
 /// a path that is no file.
-fn named_file(dir: &str, path: &str) -> Option<PathBuf> {
+pub(crate) fn named_file(dir: &str, path: &str) -> Option<PathBuf> {
     if path.contains(['*', '?', '[']) {
         return None;
     }
@@ -189,10 +190,10 @@ fn listed(top: &Path, args: &[&str], rels: &[&str]) -> Option<HashSet<String>> {
 /// A file git tracks: its repository's top, its path from there, and
 /// whether it is as in HEAD.
 #[derive(Debug, PartialEq)]
-struct Tracked {
-    top: PathBuf,
-    rel: String,
-    unchanged: bool,
+pub(crate) struct Tracked {
+    pub(crate) top: PathBuf,
+    pub(crate) rel: String,
+    pub(crate) unchanged: bool,
 }
 
 /// What git says of `full` in the repository at `top`, asked about this
@@ -215,7 +216,7 @@ fn state_alone(top: &Path, full: &Path) -> Option<Tracked> {
 /// file can take the hook past its time limit on a busy machine, where each
 /// start of a process waits its turn. A file the one answer does not cover
 /// is asked about on its own.
-fn states_of(files: &[PathBuf]) -> Vec<Option<Tracked>> {
+pub(crate) fn states_of(files: &[PathBuf]) -> Vec<Option<Tracked>> {
     let mut tops = HashMap::new();
     let placed: Vec<Option<(PathBuf, Option<String>)>> = files
         .iter()
@@ -324,7 +325,8 @@ pub fn run(input: &Input) -> Vec<Finding> {
             continue;
         }
         let hash = path_hash(&rel);
-        if as_last_edited(&own_mark(input, &hash), full) {
+        let key = mark_key(&top, &rel);
+        if as_last_edited(&own_mark(input, &key), full) {
             continue;
         }
         let store = stores
@@ -335,7 +337,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
             .is_some_and(|store| copy_in(store, &hash, &input.text("session_id")).is_file())
         {
             kept.push(rel);
-        } else if note_stopped(input, &hash) == Some(true) {
+        } else if note_stopped(input, &key) == Some(true) {
             unknown.push(rel);
         }
     }
