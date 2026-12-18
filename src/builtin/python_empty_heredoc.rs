@@ -14,6 +14,15 @@
 //! not read where bash reads it) the call is stopped once per session and
 //! command, as a rule with `deny-once` stops it; the same command sent
 //! again goes through.
+//!
+//! `true` always succeeds, so a command that goes on by its exit status is
+//! not rewritten but stopped the same way: a `||` on the rest of the line
+//! whose next command is not `true` or `:` (`python - <<'EOF' || python -c
+//! "…"` would never run the second), and a command that uses the status in
+//! `if`, `while`, `until`, `elif`, `then`, `do` or `!`. When in doubt it
+//! stops: `||` at the end of the line, in a pipeline or after `&&` counts as
+//! well. `|| true`, `;`, `&&` without a `||` after it, and the end of the
+//! line are rewritten as before.
 
 use std::sync::LazyLock;
 
@@ -36,12 +45,49 @@ static PYTHON_STDIN: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// The same after another word (`if python - <<EOF`, `! python -`).
+static PYTHON_LATER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:^|[;&|(!{]|\b(?:if|elif|while|until|then|do|else|time))\s*(?:python[0-9.]*|py)(?:\.exe)?(?:\s+-(?:[XW]\s+[^\s-]\S*|[A-Za-z0-9.]+))*\s+-(?:\s|$)",
+    )
+    .unwrap()
+});
+
 /// The end of the `-` in a command that reads its script from stdin.
 fn stdin_dash_end(run: &Run) -> Option<usize> {
     PYTHON_STDIN
         .captures(&run.text)
         .and_then(|c| c.get(1))
         .map(|dash| dash.end())
+}
+
+/// Whether the exit status of the command that ends at `end` in `command`
+/// may be used by what follows or surrounds it, so that `true` in its place
+/// could change what runs. `unquoted` is `command` with quoted text blanked.
+fn status_may_matter(command: &str, unquoted: &str, end: usize) -> bool {
+    static BRANCHES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?:^|[\s;&|(){}])(?:if|elif|while|until|then|do|case)(?:\s|;|$)|(?:^|\s)!(?:\s|$)",
+        )
+        .unwrap()
+    });
+    static TRUE_NEXT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^\s*(?:true|:)(?:\s+[0-9]*(?:>>?|<)&?\s*[^\s;&|<>]+)*\s*(?:\z|\n|;|&&|\|\||\||&|#)",
+        )
+        .unwrap()
+    });
+    if BRANCHES.is_match(unquoted) {
+        return true;
+    }
+    let (Some(rest), Some(rest_unquoted)) = (command.get(end..), unquoted.get(end..)) else {
+        return true;
+    };
+    // What the rest of the line says: up to a `;` or the line end.
+    let limit = rest_unquoted.find([';', '\n']).unwrap_or(rest.len());
+    rest_unquoted[..limit]
+        .match_indices("||")
+        .any(|(at, _)| !TRUE_NEXT.is_match(&rest[at + 2..]))
 }
 
 pub fn run(input: &Input) -> Vec<Finding> {
@@ -54,8 +100,21 @@ pub fn run(input: &Input) -> Vec<Finding> {
     }
     let mut edits = Vec::new();
     let mut stop = false;
+    let mut by_status = false;
+    let unquoted = shell::unquoted(&command);
     for run in shell::runs_of(&command, Dialect::Bash) {
         let Some(end) = stdin_dash_end(&run) else {
+            // `python -` after `if`, `while`, `until`, `!`...: not a command
+            // that can be renamed, and its status decides what runs.
+            if PYTHON_LATER.is_match(&run.text)
+                && run
+                    .heredocs()
+                    .last()
+                    .is_some_and(|body| body.text.trim().is_empty())
+            {
+                stop = true;
+                by_status = true;
+            }
             continue;
         };
         let bodies = run.heredocs();
@@ -70,19 +129,33 @@ pub fn run(input: &Input) -> Vec<Finding> {
             continue;
         }
         match run.at() {
-            Some(at) if body.sure && bodies.len() == 1 => edits.push(Edit {
-                start: at,
-                end: at + end,
-                expect: run.text[..end].to_string(),
-                with: "true".to_string(),
-            }),
+            Some(at) if body.sure && bodies.len() == 1 => {
+                if command.get(at..at + run.text.len()) != Some(run.text.as_str())
+                    || status_may_matter(&command, &unquoted, at + run.text.len())
+                {
+                    stop = true;
+                    by_status = true;
+                } else {
+                    edits.push(Edit {
+                        start: at,
+                        end: at + end,
+                        expect: run.text[..end].to_string(),
+                        with: "true".to_string(),
+                    });
+                }
+            }
             _ => stop = true,
         }
     }
     if stop {
         let see = docs::pointer("(", "bash.md", ")");
+        let why = if by_status {
+            "この python を true に書き換えると、直後の || の後の処理(または if・while・! の分岐)が実行されなくなる(変わる)ので書き換えなかった。"
+        } else {
+            ""
+        };
         let message = format!(
-            "python - に渡す heredoc の中身が空(または空かどうか読み取れない)。空のまま渡すと、Git Bash では python の対話モード(REPL)が起動して終了せず、出力が数百 MB に達する。\
+            "python - に渡す heredoc の中身が空(または空かどうか読み取れない)。空のまま渡すと、Git Bash では python の対話モード(REPL)が起動して終了せず、出力が数百 MB に達する。{why}\
              スクリプトは Write でファイルに保存して python <file> で実行する{see}。意図どおりなら同じコマンドを再実行すれば通る。"
         );
         return vec![once::deny_once(input, ID, &command, &message)];

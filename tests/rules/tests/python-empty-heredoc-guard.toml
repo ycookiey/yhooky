@@ -85,3 +85,107 @@ name = "two-heredocs"
 rule = "python-empty-heredoc-guard"
 expect = "deny"
 command = "python - <<'A' <<'B'\nA\nB"
+
+# `true` always succeeds, so what goes on by the exit status is not rewritten.
+[[case]]
+name = "or-true"
+rule = "python-empty-heredoc-guard"
+expect = "rewrite"
+command = "python - <<'EOF' 2>/dev/null || true\nEOF"
+rewritten = "true <<'EOF' 2>/dev/null || true\nEOF"
+
+[[case]]
+name = "or-colon"
+rule = "python-empty-heredoc-guard"
+expect = "rewrite"
+command = "python - <<'EOF' || :\nEOF"
+rewritten = "true <<'EOF' || :\nEOF"
+
+[[case]]
+name = "or-true-with-a-redirect-then-more"
+rule = "python-empty-heredoc-guard"
+expect = "rewrite"
+command = "python - <<'EOF' || true 2>/dev/null && echo x\nEOF"
+rewritten = "true <<'EOF' || true 2>/dev/null && echo x\nEOF"
+
+[[case]]
+name = "semicolon-then-or"
+rule = "python-empty-heredoc-guard"
+expect = "rewrite"
+command = "python - <<'EOF'; echo x || echo y\nEOF"
+rewritten = "true <<'EOF'; echo x || echo y\nEOF"
+
+[[case]]
+name = "and-without-or"
+rule = "python-empty-heredoc-guard"
+expect = "rewrite"
+command = "python - <<'EOF' && echo ok\nEOF"
+rewritten = "true <<'EOF' && echo ok\nEOF"
+
+[[case]]
+name = "or-another-command"
+rule = "python-empty-heredoc-guard"
+expect = "deny"
+command = "python - <<'EOF' 2>/dev/null || python -c \"\nprint(1)\n\"\nEOF"
+contains = "|| の後の処理"
+
+[[case]]
+name = "or-echo"
+rule = "python-empty-heredoc-guard"
+expect = "deny"
+command = "python - <<'EOF' || echo skip\nEOF"
+contains = "書き換えなかった"
+
+[[case]]
+name = "or-at-the-line-end"
+rule = "python-empty-heredoc-guard"
+expect = "deny"
+command = "python - <<'EOF' ||\nEOF"
+
+[[case]]
+name = "in-a-pipeline-then-or"
+rule = "python-empty-heredoc-guard"
+expect = "deny"
+command = "python - <<'EOF' | cat || real\nEOF"
+
+[[case]]
+name = "and-then-or"
+rule = "python-empty-heredoc-guard"
+expect = "deny"
+command = "python - <<'EOF' && a || real\nEOF"
+
+[[case]]
+name = "or-true-then-or"
+rule = "python-empty-heredoc-guard"
+expect = "deny"
+command = "python - <<'EOF' || true || real\nEOF"
+
+[[case]]
+name = "if-condition"
+rule = "python-empty-heredoc-guard"
+expect = "deny"
+command = "if python - <<'EOF'; then echo a; else echo b; fi\nEOF"
+
+[[case]]
+name = "if-on-its-own-line"
+rule = "python-empty-heredoc-guard"
+expect = "deny"
+command = "if\n  python - <<'EOF'\nEOF\nthen echo a; fi"
+
+[[case]]
+name = "negated"
+rule = "python-empty-heredoc-guard"
+expect = "deny"
+command = "! python - <<'EOF'\nEOF"
+
+[[case]]
+name = "while-condition"
+rule = "python-empty-heredoc-guard"
+expect = "deny"
+command = "while python - <<'EOF'; do break; done\nEOF"
+
+[[case]]
+name = "until-condition"
+rule = "python-empty-heredoc-guard"
+expect = "deny"
+command = "until python - <<'EOF'; do break; done\nEOF"
