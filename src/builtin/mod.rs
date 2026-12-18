@@ -26,6 +26,7 @@ pub mod post_push;
 pub mod private_words;
 pub mod public_writing;
 pub mod push_check;
+pub mod python_empty_heredoc;
 pub mod rm_junction;
 pub mod sendfile;
 pub mod stage_own_edit;
@@ -35,7 +36,7 @@ pub mod wago;
 type Check = fn(&Input) -> Vec<Finding>;
 
 /// Every built-in check, by the name a rule file uses.
-pub const ALL: [(&str, Check); 22] = [
+pub const ALL: [(&str, Check); 23] = [
     ("backslash-shrink-guard", backslash::run),
     ("rm-junction-guard", rm_junction::run),
     ("askuser-label-guard", askuser::run),
@@ -58,6 +59,7 @@ pub const ALL: [(&str, Check); 22] = [
     ("heredoc-size-guard", heredoc_size::run),
     ("public-repo-writing-reminder", public_writing::run),
     ("pending-marker-reminder", pending_marker::run),
+    ("python-empty-heredoc-guard", python_empty_heredoc::run),
 ];
 
 pub fn find(name: &str) -> Option<Check> {

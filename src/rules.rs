@@ -422,17 +422,8 @@ fn evaluate(rule: &RuleDef, input: &Input, repo: &Repo) -> Option<Finding> {
     // something that cannot be taken back (a message sent) stops the first
     // call instead, and lets the same call through when sent again.
     if rule.action == "deny-once" || rule.action == REWRITE {
-        return Some(if first_meeting(rule, input, &text) {
-            Finding::new(
-                &rule.id,
-                Kind::Deny,
-                format!(
-                    "{message}(一度だけブロックした。このまま続行するなら、同じ操作を再実行すれば通る)"
-                ),
-            )
-        } else {
-            Finding::new(&rule.id, Kind::Context, message)
-        });
+        let first = first_meeting(rule, input, &text);
+        return Some(once::denied_once(&rule.id, first, &message));
     }
     Some(Finding::new(&rule.id, kind(&rule.action)?, message))
 }

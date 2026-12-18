@@ -1,0 +1,87 @@
+# A heredoc with nothing in it, given to `python -`, is run as `true`; one with a
+# script is let through; where the command cannot be changed in place it is stopped once.
+[setup]
+env = { RULE_ONCE_STATE_DIR = "{root}/rule-once" }
+
+[[case]]
+name = "empty"
+rule = "python-empty-heredoc-guard"
+expect = "rewrite"
+command = "python - <<'EOF'\nEOF"
+rewritten = "true <<'EOF'\nEOF"
+contains = "true に書き換えて実行した"
+
+[[case]]
+name = "blank-lines"
+rule = "python-empty-heredoc-guard"
+expect = "rewrite"
+command = "python - <<'EOF'\n\n   \nEOF"
+rewritten = "true <<'EOF'\n\n   \nEOF"
+
+[[case]]
+name = "option-value-redirect-and-what-follows"
+rule = "python-empty-heredoc-guard"
+expect = "rewrite"
+command = "cd d && python3 -X utf8 - \"$dir\" 2>/dev/null <<'EOF' || true\n\nEOF\necho after"
+rewritten = "cd d && true \"$dir\" 2>/dev/null <<'EOF' || true\n\nEOF\necho after"
+
+[[case]]
+name = "windows-launcher"
+rule = "python-empty-heredoc-guard"
+expect = "rewrite"
+command = "py -3 - <<EOF\nEOF"
+rewritten = "true <<EOF\nEOF"
+
+[[case]]
+name = "script"
+rule = "python-empty-heredoc-guard"
+expect = "quiet"
+command = "python - <<'EOF'\nprint(1)\nEOF"
+
+[[case]]
+name = "only-a-comment-is-a-script"
+rule = "python-empty-heredoc-guard"
+expect = "quiet"
+command = "python - <<'EOF'\n# todo\nEOF"
+
+[[case]]
+name = "a-file-not-stdin"
+rule = "python-empty-heredoc-guard"
+expect = "quiet"
+command = "python script.py <<'EOF'\nEOF"
+
+[[case]]
+name = "not-python"
+rule = "python-empty-heredoc-guard"
+expect = "quiet"
+command = "cat <<'EOF'\nEOF"
+
+[[case]]
+name = "the-words-in-text"
+rule = "python-empty-heredoc-guard"
+expect = "quiet"
+command = "echo \"python - <<'EOF'\""
+
+[[case]]
+name = "after-timeout"
+rule = "python-empty-heredoc-guard"
+expect = "deny"
+command = "timeout 5 python - <<'EOF'\nEOF"
+
+[[case]]
+name = "after-timeout-again"
+rule = "python-empty-heredoc-guard"
+expect = "context"
+command = "timeout 5 python - <<'EOF'\nEOF"
+
+[[case]]
+name = "in-a-shell-started-inside"
+rule = "python-empty-heredoc-guard"
+expect = "deny"
+command = "bash -c 'python - <<EOF\nEOF'"
+
+[[case]]
+name = "two-heredocs"
+rule = "python-empty-heredoc-guard"
+expect = "deny"
+command = "python - <<'A' <<'B'\nA\nB"

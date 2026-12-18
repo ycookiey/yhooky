@@ -18,4 +18,5 @@ builtins = [
   "avoid-words-reminder",
   "private-word-guard",
   "heredoc-size-guard",
+  "python-empty-heredoc-guard",
 ]
