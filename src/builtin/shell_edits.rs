@@ -1,6 +1,6 @@
 //! What a shell command changed in the files it names, kept as this
 //! session's own changes (a part of stage-own-edit-reminder, PreToolUse and
-//! PostToolUse, Bash).
+//! PostToolUse and PostToolUseFailure, Bash).
 //!
 //! stage-own-edit-reminder knows the files this session changed with Edit,
 //! Write and MultiEdit: an own mark, with the hash of the file as the last
@@ -208,6 +208,27 @@ fn operand(word: &str) -> &str {
     }
 }
 
+/// Removes what was kept for a call more than a day ago: a call whose end
+/// no hook saw (the session was closed, or the settings send only a
+/// success to the hook) leaves it.
+fn forget_old(dir: Option<&Path>) {
+    const DAY: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+    let Some(entries) = dir.and_then(|dir| fs::read_dir(dir).ok()) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > DAY);
+        if old {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Before a Bash call: what the files it names were.
 pub(super) fn before(input: &Input) {
     if input
@@ -220,6 +241,7 @@ pub(super) fn before(input: &Input) {
     let (Some(record), command) = (kept(input), input.command()) else {
         return;
     };
+    forget_old(record.parent());
     let mut files: Vec<PathBuf> = Vec::new();
     'parts: for (dir, head) in parts_with_dirs(&command, &input.cwd()) {
         if reads_only(&head) {
@@ -287,7 +309,10 @@ pub(super) fn before(input: &Input) {
 }
 
 /// After a Bash call: marks the files it changed that were not other
-/// changes' (see the top). A call that failed only clears what was kept.
+/// changes' (see the top). A call that failed (PostToolUseFailure, a command
+/// that exits with an error) counts as one that ran: what it changed before
+/// it failed is this session's change as much as what a command that went
+/// on to succeed changed.
 pub(super) fn after(input: &Input) {
     let Some(record) = kept(input) else {
         return;
@@ -296,9 +321,6 @@ pub(super) fn after(input: &Input) {
         return;
     };
     let _ = fs::remove_file(&record);
-    if input.event() != "PostToolUse" {
-        return;
-    }
     let Ok(before) = serde_json::from_str::<Before>(&text) else {
         return;
     };

@@ -7,6 +7,8 @@ use std::process::{Command, Stdio};
 use serde_json::{Value, json};
 
 const RULES: &str = r#"
+builtins = ["python-empty-heredoc-guard"]
+
 [[rule]]
 id = "rename-sed"
 event = "PreToolUse"
@@ -94,6 +96,22 @@ fn another_rule_that_stops_the_call_leaves_it_unchanged() {
     assert_eq!(specific["permissionDecision"], "deny");
     assert!(specific.get("updatedInput").is_none(), "{out}");
     assert!(specific.get("additionalContext").is_none(), "{out}");
+}
+
+#[test]
+fn rewrites_of_a_rule_and_of_a_built_in_check_are_made_in_one_command() {
+    let out = hook("sed -i s/a/b/ x && python - <<'EOF'\nEOF").unwrap();
+    let specific = &out["hookSpecificOutput"];
+    assert_eq!(
+        specific["updatedInput"]["command"],
+        "sed-keep-eol -i s/a/b/ x && true <<'EOF'\nEOF"
+    );
+    assert!(specific.get("permissionDecision").is_none(), "{out}");
+    let note = specific["additionalContext"].as_str().unwrap();
+    assert!(
+        note.contains("sed-keep-eol") && note.contains("true に書き換えて"),
+        "{note}"
+    );
 }
 
 #[test]

@@ -279,14 +279,14 @@ fn a_long_or_background_call_writes_no_mark() {
     assert!(yhooky::builtin::stage_own_edit::run(&post).is_empty());
     assert!(!s.mark(&repo, "c.md").exists());
 
-    // A failed call clears what was kept and marks nothing.
+    // A failed call (PostToolUseFailure) counts as one that ran.
     s.bash(
         "cp x d.md",
         "toolu_9",
         || write(&repo, "d.md", "two\n"),
         json!({ "event": "PostToolUseFailure" }),
     );
-    assert!(!s.mark(&repo, "d.md").exists());
+    assert!(s.mark(&repo, "d.md").exists());
     assert!(!s.records().join("toolu_9").exists());
 }
 
