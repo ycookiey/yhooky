@@ -19,10 +19,10 @@
 //! not rewritten but stopped the same way: a `||` on the rest of the line
 //! whose next command is not `true` or `:` (`python - <<'EOF' || python -c
 //! "…"` would never run the second), and a command that uses the status in
-//! `if`, `while`, `until`, `elif`, `then`, `do` or `!`. When in doubt it
+//! `if`, `while`, `until`, `elif`, `then`, `do`, `case` or `!`. When in doubt it
 //! stops: `||` at the end of the line, in a pipeline or after `&&` counts as
 //! well. `|| true`, `;`, `&&` without a `||` after it, and the end of the
-//! line are rewritten as before.
+//! line are rewritten.
 
 use std::sync::LazyLock;
 

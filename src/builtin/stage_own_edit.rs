@@ -75,7 +75,7 @@ pub(crate) fn path_hash(rel: &str) -> String {
 /// top and the file's path from it. Not the path alone (as the copy is
 /// kept, in the repository itself): the marks of a session are all in one
 /// folder, and a file of the same path in another repository is not this
-/// one. A mark made before the top was part of the key is not read.
+/// one.
 pub fn mark_key(top: &Path, rel: &str) -> String {
     path_hash(&format!(
         "{}\n{rel}",

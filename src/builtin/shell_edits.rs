@@ -4,7 +4,7 @@
 //!
 //! stage-own-edit-reminder knows the files this session changed with Edit,
 //! Write and MultiEdit: an own mark, with the hash of the file as the last
-//! edit left it. A file changed from the shell (`sed-keep-eol`, `cp`, a
+//! edit left it. A file changed from the shell (`sed -i`, `cp`, a
 //! script) has no such mark, so `git add` of it and the next Edit stop for
 //! changes that are this session's own.
 //!
@@ -159,7 +159,7 @@ const GIT_READ_ONLY: &[&str] = &[
 
 /// Whether one command (as [`parts_with_dirs`] gives it) only reads. A
 /// wrong "no" costs one more look with git; a wrong "yes" leaves a change
-/// unremembered, which is how it was before, so what is not known to read
+/// unremembered, so that `git add` of it stops; what is not known to read
 /// only counts as writing.
 fn reads_only(head: &str) -> bool {
     static HARMLESS_REDIRECT: LazyLock<Regex> =
