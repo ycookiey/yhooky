@@ -74,7 +74,9 @@ fn left_behind(marker: &Value, file: &Path, now: SystemTime) -> bool {
         .and_then(Value::as_f64)
         .filter(|h| *h >= 0.0)
         .unwrap_or(DEFAULT_STALE_HOURS);
-    now.duration_since(last).unwrap_or(Duration::ZERO) > Duration::from_secs_f64(hours * 3600.0)
+    // More hours than a Duration holds are never over.
+    Duration::try_from_secs_f64(hours * 3600.0)
+        .is_ok_and(|allowed| now.duration_since(last).unwrap_or(Duration::ZERO) > allowed)
 }
 
 /// The notes for `session` from the markers in `project`, as of `now`;
@@ -230,6 +232,23 @@ mod tests {
                                "remind": "mine", "orphan": "left", "stale_hours": 0.5}),
         );
         assert_eq!(f.notes("b", SystemTime::now() + hours(1)), ["left"]);
+    }
+
+    /// `stale_hours` that no clock reaches is a marker never left behind,
+    /// and the markers after it still count.
+    #[test]
+    fn a_stale_hours_past_counting_is_never_reached() {
+        let f = fixture();
+        f.marker(
+            "a.json",
+            serde_json::json!({"session_id": "a", "remind": "mine",
+                               "orphan": "never", "stale_hours": 1e300}),
+        );
+        f.marker(
+            "b.json",
+            serde_json::json!({"session_id": "a", "remind": "mine", "orphan": "left"}),
+        );
+        assert_eq!(f.notes("b", SystemTime::now() + hours(4)), ["left"]);
     }
 
     #[test]
