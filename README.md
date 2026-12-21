@@ -205,7 +205,7 @@ The built-in checks that ask what a Bash or PowerShell command runs (`push-check
 
 **Which commands run, and in which folder.** The command is read as the shell would read it:
 
-- It is split at `&&`, `||`, `;`, `|`, `&`, parentheses and line ends outside quotes, and lines continued with `\` are joined. Words that only start the rest of a command (`VAR=value`, `sudo`, `env`, `nohup`, `timeout <n>`, `time` and the like) are taken off its start. An unclosed quote or parenthesis is read to the end of the command (bash would reject the command and run nothing).
+- It is split at `&&`, `||`, `;`, `|`, `&`, parentheses and line ends outside quotes, and lines continued with `\` are joined. Words that only start the rest of a command (`VAR=value`, `sudo`, `env`, `nohup`, `timeout <n>`, `time`, `if`, `!` and the like) are taken off its start. An unclosed quote or parenthesis is read to the end of the command (bash would reject the command and run nothing).
 - Quoted text, comments and heredoc bodies are data, not commands: a commit message or a PR body that mentions `git push` or `cd` runs nothing. Substitutions (`$(…)`, backquotes, `<(…)`, `>(…)`) run, also inside double quotes and in a heredoc whose delimiter is not quoted (`<<EOF`, unlike `<<'EOF'`).
 - What is handed to a shell runs:
   - a quoted argument after `-c`, `/c` or `-Command` (`bash -c "…"`, `cmd /c "…"`, `pwsh -Command "…"`), but not after a command whose `-c` means something else (`grep -c`);

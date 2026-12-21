@@ -32,10 +32,11 @@ pub enum Dialect {
     PowerShell,
 }
 
-/// Leading words that only set up how the rest runs.
+/// Leading words that only set up how the rest runs, or (`if`, `!`) read
+/// its exit status.
 static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?:[({]\s*|[A-Za-z_][A-Za-z0-9_]*=\S*\s+|then\s+|do\s+|else\s+|(?:[^\s/]*/)*(?:timeout(\s+-\S+)*\s+\S+|nohup|exec|time|command|nice(\s+-n\s*\S+|\s+-\S+)*|sudo(\s+-[ugpCDhrtU]\s*\S+|\s+-\S+)*|env(\s+-[uC]\s*\S+|\s+-[i0v]+|\s+--(unset|chdir)=\S+|\s+--(ignore-environment|null|debug)?)*|wsl(\s+-e)?|busybox|flock(\s+-\S+)*\s+\S+)\s+)",
+        r"^(?:[({]\s*|[A-Za-z_][A-Za-z0-9_]*=\S*\s+|then\s+|do\s+|else\s+|if\s+|!\s+|(?:[^\s/]*/)*(?:timeout(\s+-\S+)*\s+\S+|nohup|exec|time|command|nice(\s+-n\s*\S+|\s+-\S+)*|sudo(\s+-[ugpCDhrtU]\s*\S+|\s+-\S+)*|env(\s+-[uC]\s*\S+|\s+-[i0v]+|\s+--(unset|chdir)=\S+|\s+--(ignore-environment|null|debug)?)*|wsl(\s+-e)?|busybox|flock(\s+-\S+)*\s+\S+)\s+)",
     )
     .unwrap()
 });
@@ -422,7 +423,9 @@ fn clean(part: &str, dialect: Dialect) -> String {
 /// What [`clean`] gives, and where it starts in `part`: Some only when it
 /// is a slice of `part` as written (no continued lines joined) and what was
 /// taken off before it only sets up this shell's own command (`VAR=value`,
-/// `(`, `{`, `then`, `do`, `else`). A command another program starts
+/// `(`, `{`, `then`, `do`, `else`). A command whose status `if` or `!`
+/// reads has no place, as a change there could change what runs after it,
+/// and neither has one another program starts
 /// (`sudo`, `timeout`, `wsl`, `time`, ...) has no place: its first word is
 /// not a command this shell runs by that name.
 fn clean_at(part: &str, dialect: Dialect) -> (String, Option<usize>) {
@@ -2108,7 +2111,7 @@ pub fn runs_of(command: &str, dialect: Dialect) -> Vec<Run> {
 /// The commands `command` (Bash) runs, in order, each as written (quotes
 /// kept; continued lines joined; heredoc bodies left out) without leading
 /// `VAR=value`, `timeout <n>`, `nohup`, `exec`, `time`, `then`, `do`,
-/// `else`, `(` and `{`. Parts are split at `&&`, `||`, `;`, `|`, `&`,
+/// `else`, `if`, `!`, `(` and `{`. Parts are split at `&&`, `||`, `;`, `|`, `&`,
 /// parentheses and line ends outside quotes; see the module doc for what
 /// else counts.
 pub fn commands(command: &str) -> Vec<String> {
@@ -2322,7 +2325,7 @@ mod tests {
                 "gh pr create --body \"$(cat <<'EOF'\ncd x && git push\nEOF\n)\"",
                 &["cat <<'EOF'", "gh pr create --body \"$(cat <<'EOF'\n)\""],
             ),
-            ("if true; then git push; fi", &["if true", "git push"]),
+            ("if true; then git push; fi", &["true", "git push"]),
             (
                 "# check the repo's state\ngit status && git push",
                 &["git status", "git push"],
@@ -2839,6 +2842,33 @@ mod tests {
         ] {
             assert!(runs(&push, command), "{command}");
         }
+    }
+
+    /// What `if` and `!` start is the command, and its place is not given:
+    /// a command renamed there would change which way the shell goes.
+    #[test]
+    fn reads_the_command_after_if_and_not() {
+        for (command, want) in [
+            ("if git add x; then git commit; fi", "git add x"),
+            ("! git add x", "git add x"),
+            ("if ! A=1 git add x; then :; fi", "git add x"),
+            ("if (git add x); then :; fi", "git add x"),
+            ("iffy git add x", "iffy git add x"),
+            ("!git add x", "!git add x"),
+        ] {
+            let runs = runs_of(command, Dialect::Bash);
+            let found = runs.iter().find(|r| r.text == want);
+            assert!(found.is_some(), "{command}: {runs:?}");
+            if want.starts_with("git") {
+                assert_eq!(found.unwrap().at(), None, "{command}");
+            }
+        }
+        // A commit message that mentions a push is data after `if` too.
+        let push = &crate::builtin::post_push::GIT_PUSH;
+        let mention = "if git commit -F - <<'EOF'\nsay git push\nEOF\nthen true; fi";
+        assert!(!runs(push, mention));
+        assert!(runs(push, "if git push; then true; fi"));
+        assert!(runs(push, "! git push"));
     }
 
     #[test]

@@ -381,6 +381,8 @@ mod tests {
             ("cd /c/a && (b) & git push", "C:/here"),
             ("cd /c/a && { b; c; } & git push", "C:/here"),
             ("if cd /c/a; then b; fi & git push", "C:/here"),
+            ("if cd /c/a; then git push; fi", "/c/a"),
+            ("! cd /c/a || git push", "/c/a"),
             ("cd /c/a && git push & cd /c/b", "/c/a"),
             ("cd /c/a; b & git push", "/c/a"),
             ("cd /c/a\nb & git push", "/c/a"),

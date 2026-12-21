@@ -61,16 +61,16 @@ fn stdin_dash_end(run: &Run) -> Option<usize> {
         .map(|dash| dash.end())
 }
 
+/// A word that makes a command go on by an exit status.
+static BRANCHES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[\s;&|(){}])(?:if|elif|while|until|then|do|case)(?:\s|;|$)|(?:^|\s)!(?:\s|$)")
+        .unwrap()
+});
+
 /// Whether the exit status of the command that ends at `end` in `command`
 /// may be used by what follows or surrounds it, so that `true` in its place
 /// could change what runs. `unquoted` is `command` with quoted text blanked.
 fn status_may_matter(command: &str, unquoted: &str, end: usize) -> bool {
-    static BRANCHES: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"(?:^|[\s;&|(){}])(?:if|elif|while|until|then|do|case)(?:\s|;|$)|(?:^|\s)!(?:\s|$)",
-        )
-        .unwrap()
-    });
     static TRUE_NEXT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"^\s*(?:true|:)(?:\s+[0-9]*(?:>>?|<)&?\s*[^\s;&|<>]+)*\s*(?:\z|\n|;|&&|\|\||\||&|#)",
@@ -104,7 +104,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
     let unquoted = shell::unquoted(&command);
     for run in shell::runs_of(&command, Dialect::Bash) {
         let Some(end) = stdin_dash_end(&run) else {
-            // `python -` after `if`, `while`, `until`, `!`...: not a command
+            // `python -` after `while`, `until`, `elif`...: not a command
             // that can be renamed, and its status decides what runs.
             if PYTHON_LATER.is_match(&run.text)
                 && run
@@ -144,7 +144,10 @@ pub fn run(input: &Input) -> Vec<Finding> {
                     });
                 }
             }
-            _ => stop = true,
+            _ => {
+                stop = true;
+                by_status |= BRANCHES.is_match(&unquoted);
+            }
         }
     }
     if stop {
@@ -230,6 +233,24 @@ mod tests {
             "python -",
         ] {
             assert!(run(&input(command, "s")).is_empty(), "{command}");
+        }
+    }
+
+    #[test]
+    fn says_why_a_command_whose_status_is_used_is_not_rewritten() {
+        for (at, command) in [
+            "if python - <<'EOF'\nEOF\nthen echo a; fi",
+            "! python - <<'EOF'\nEOF",
+            "while python - <<'EOF'\nEOF\ndo echo a; done",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let session = format!("status-{at}-{}", std::process::id());
+            let found = run(&input(command, &session));
+            assert_eq!(found.len(), 1, "{command}");
+            assert!(found[0].edits.is_empty(), "{command}");
+            assert!(found[0].message.contains("if・while・!"), "{command}");
         }
     }
 

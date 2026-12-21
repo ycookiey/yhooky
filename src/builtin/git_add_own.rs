@@ -369,6 +369,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reads_the_paths_added_after_if_and_not() {
+        let added = |command: &str| -> Vec<String> {
+            parts_with_dirs(command, "C:/here")
+                .iter()
+                .flat_map(|(_, head)| added_paths(head))
+                .collect()
+        };
+        for command in [
+            "git add a.md",
+            "if git add a.md; then git commit -m x; fi",
+            "! git add a.md",
+            "if ! git add a.md; then exit 1; fi",
+        ] {
+            assert_eq!(added(command), ["a.md"], "{command}");
+        }
+        assert!(added("echo if git add a.md").is_empty());
+    }
+
+    #[test]
     fn finds_the_paths_git_add_names() {
         assert_eq!(added_paths("git add a.md b.md"), ["a.md", "b.md"]);
         assert_eq!(added_paths("git -C /c/r add -- -x.md"), ["-x.md"]);

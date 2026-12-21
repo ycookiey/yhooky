@@ -232,6 +232,9 @@ mod tests {
             "cd /c/x && git -C /c/x commit --amend --no-edit && git push --force-with-lease",
             "git commit -F - <<'EOF'\nmessage\nEOF\ngit push",
             "git -C \"C:/a b\" commit -m x && git push",
+            "if git commit -m x; then git push; fi",
+            "! git commit -m x || git push",
+            "if ! git commit -m x; then exit 1; fi; git push",
         ] {
             assert!(commits_before_push(command), "{command}");
         }
