@@ -74,6 +74,78 @@ expect = "quiet"
 input = { hook_event_name = "PostToolUse", tool_input = { command = 'head -2 README.md' }, tool_response = { stdout = "1\n2\n" } }
 
 [[case]]
+name = "long-option"
+rule = "head-truncation-reminder"
+expect = "quiet"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'ls | head --lines=20' }, tool_response = { stdout = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n" } }
+
+[[case]]
+name = "long-option-full"
+rule = "head-truncation-reminder"
+expect = "context"
+contains = "12 行"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'ls | head --lines 12' }, tool_response = { stdout = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n" } }
+
+[[case]]
+name = "all-but-the-last"
+rule = "head-truncation-reminder"
+expect = "quiet"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'ls | head -n -2' }, tool_response = { stdout = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n" } }
+
+[[case]]
+name = "another-program"
+rule = "head-truncation-reminder"
+expect = "quiet"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'ls | header' }, tool_response = { stdout = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n" } }
+
+[[case]]
+name = "bytes-short"
+rule = "head-truncation-reminder"
+expect = "quiet"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'ls | head -c 100' }, tool_response = { stdout = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n" } }
+
+[[case]]
+name = "bytes-full"
+rule = "head-truncation-reminder"
+expect = "context"
+contains = "20 バイト"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'ls | head -c 20' }, tool_response = { stdout = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n" } }
+
+[[case]]
+name = "bytes-in-thousands"
+rule = "head-truncation-reminder"
+expect = "quiet"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'ls | head -c 2k' }, tool_response = { stdout = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n" } }
+
+[[case]]
+name = "option-before"
+rule = "head-truncation-reminder"
+expect = "context"
+contains = "3 行"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'ls | head -q -n 3' }, tool_response = { stdout = "1\n2\n3\n" } }
+
+[[case]]
+name = "redirected"
+rule = "head-truncation-reminder"
+expect = "context"
+contains = "3 行"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'ls | head -3 2>/dev/null' }, tool_response = { stdout = "1\n2\n3\n" } }
+
+[[case]]
+name = "unknown-number"
+rule = "head-truncation-reminder"
+expect = "context"
+contains = "10 行"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'ls | head -n "$N"' }, tool_response = { stdout = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n" } }
+
+[[case]]
+name = "in-quotes"
+rule = "head-truncation-reminder"
+expect = "context"
+contains = "3 行"
+input = { hook_event_name = "PostToolUse", tool_input = { command = 'bash -c "ls | head -3"' }, tool_response = { stdout = "1\n2\n3\n" } }
+
+[[case]]
 name = "tail-not-head"
 rule = "head-truncation-reminder"
 expect = "quiet"
