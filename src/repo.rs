@@ -50,17 +50,103 @@ pub fn dir(input: &Input, first: First) -> String {
     strip_quote(strip_quote(&dir, '"'), '\'').to_string()
 }
 
-/// A change of folder, its options (`-P`, `-Path`) passed over.
+/// One word, which may be quoted in part (`a/"b c"`) or hold escaped blanks.
+const WORD: &str = r#"(?:"[^"]*"|'[^']*'|\\.|\\$|[^\s;&|<>"'\\])+"#;
+/// A change of folder, its options (`-P`, `-Path`) passed over: the
+/// command's name, and the folder if one is given. cmd's `cd /d C:\x`
+/// changes the drive too; without a folder after it, `/d` is one itself.
 static CD_HEAD: LazyLock<Regex> = LazyLock::new(|| {
-    // cmd's `cd /d C:\x` changes the drive too.
-    Regex::new(
-        r#"(?i)^(?:cd|pushd|Set-Location)(?:\s+-\S+|\s+/d)*(?:\s+("[^"]*"|'[^']*'|[^\s;&|]+))?"#,
-    )
+    Regex::new(&format!(
+        r"(?i)^(cd|pushd|popd|Set-Location)(?:\s+-\S+)*(?:(?:\s+/d)?\s+({WORD}))?(?:[\s;&|<>]|$)"
+    ))
     .unwrap()
 });
-/// `git -C <dir>` at the start of a part.
-static GIT_C_ARG: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^git(?:\s+-[^C\s]\S*)*\s+-C\s+("[^"]*"|'[^']*'|\S+)"#).unwrap());
+/// `git -C <dir>` at the start of a part, after git's other options
+/// (`-c <key=value>` takes a word of its own).
+static GIT_C_ARG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(
+        r"^git(?:\s+-c\s+{WORD}|\s+-[^Cc\s]\S*)*\s+-C\s+({WORD})"
+    ))
+    .unwrap()
+});
+
+/// `word` as the shell hands it on: quotes taken off, and blanks escaped
+/// with a backslash as blanks. Other backslashes stay, as they are the
+/// separators of a Windows path.
+fn unquoted_word(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut quote = None;
+    let mut chars = word.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => out.push(c),
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == '\\' && chars.peek() == Some(&' ') => {}
+            None => out.push(c),
+        }
+    }
+    out
+}
+
+/// Where the reading of a command is: the folder reached, and the ones
+/// `pushd` put aside.
+#[derive(Clone)]
+struct Place {
+    dir: String,
+    aside: Vec<String>,
+}
+
+impl Place {
+    fn new(dir: &str) -> Self {
+        Self {
+            dir: dir.to_string(),
+            aside: Vec::new(),
+        }
+    }
+
+    /// Follows `head` when it changes the folder; whether it is such a
+    /// command. `cd -`, `cd` alone and the places `pushd +1` and `popd +1`
+    /// name are not followed: the folder stays as it is.
+    fn follow(&mut self, head: &str) -> bool {
+        /// More folders put aside than this are not kept.
+        const DEEPEST: usize = 32;
+        let Some(c) = CD_HEAD.captures(head) else {
+            return false;
+        };
+        let to = c.get(2).map(|to| to.as_str());
+        match (c[1].to_lowercase().as_str(), to) {
+            ("popd", None) => {
+                if let Some(dir) = self.aside.pop() {
+                    self.dir = dir;
+                }
+            }
+            ("pushd", None) => {
+                if let Some(dir) = self.aside.last_mut() {
+                    std::mem::swap(dir, &mut self.dir);
+                }
+            }
+            ("popd", Some(_)) | (_, None | Some("-")) => {}
+            ("pushd", Some(to)) if to.starts_with('+') => {}
+            (name, Some(to)) => {
+                let moved = change_dir(&self.dir, &unquoted_word(to));
+                let left = std::mem::replace(&mut self.dir, moved);
+                if name == "pushd" && self.aside.len() < DEEPEST {
+                    self.aside.push(left);
+                }
+            }
+        }
+        true
+    }
+
+    /// The folder `head` runs in: a `git -C <dir>` at its start counts.
+    fn dir_of(&self, head: &str) -> String {
+        match GIT_C_ARG.captures(head) {
+            Some(c) => change_dir(&self.dir, &unquoted_word(&c[1])),
+            None => self.dir.clone(),
+        }
+    }
+}
 
 /// `to` from the folder `from`: as it is when absolute (`/c/x`, `C:/x`,
 /// `\\server\x`), from the home folder when it starts with `~`, else
@@ -116,27 +202,14 @@ pub fn work_dir_in(
     is_target: impl Fn(&str) -> bool,
 ) -> String {
     let runs = crate::shell::runs_of(command, dialect);
-    let follow = |until: usize, reaches: &dyn Fn(&Run) -> bool| {
-        let mut dir = cwd.to_string();
-        for run in &runs[..until] {
-            if reaches(run)
-                && let Some(c) = CD_HEAD.captures(&run.text)
-                && let Some(to) = c.get(1)
-                && to.as_str() != "-"
-            {
-                dir = change_dir(&dir, to.as_str());
-            }
-        }
-        dir
-    };
+    let mut place = Place::new(cwd);
     match runs.iter().position(|run| is_target(&run.text)) {
         Some(at) => {
             let target = &runs[at];
-            let mut dir = follow(at, &|run| run.reaches(target));
-            if let Some(c) = GIT_C_ARG.captures(&target.text) {
-                dir = change_dir(&dir, &c[1]);
+            for run in runs[..at].iter().filter(|run| run.reaches(target)) {
+                place.follow(&run.text);
             }
-            dir
+            place.dir_of(&target.text)
         }
         // Found only by the plain match: its folder from the plainly split
         // parts outside heredoc bodies, up to the target or to the end.
@@ -145,22 +218,13 @@ pub fn work_dir_in(
                 Dialect::Bash => crate::shell::split_heredocs(command).0,
                 Dialect::PowerShell => command.to_string(),
             };
-            let mut dir = cwd.to_string();
             for head in crate::shell::as_text_parts(&kept) {
                 if crate::shell::as_text_finds(head, &is_target) {
-                    if let Some(c) = GIT_C_ARG.captures(head) {
-                        dir = change_dir(&dir, &c[1]);
-                    }
-                    return dir;
+                    return place.dir_of(head);
                 }
-                if let Some(c) = CD_HEAD.captures(head)
-                    && let Some(to) = c.get(1)
-                    && to.as_str() != "-"
-                {
-                    dir = change_dir(&dir, to.as_str());
-                }
+                place.follow(head);
             }
-            dir
+            place.dir
         }
     }
 }
@@ -177,9 +241,10 @@ pub fn parts_with_dirs(command: &str, cwd: &str) -> Vec<(String, String)> {
 /// [`parts_with_dirs`] for a command of `dialect`.
 pub fn parts_with_dirs_in(command: &str, cwd: &str, dialect: Dialect) -> Vec<(String, String)> {
     let runs = crate::shell::runs_of(command, dialect);
-    // The folder each open list has reached, outermost first: a list the
+    // The place each open list has reached, outermost first: a list the
     // reading has left is not entered again, so it is dropped.
-    let mut reached: Vec<(&Run, String)> = Vec::new();
+    let mut reached: Vec<(&Run, Place)> = Vec::new();
+    let start = Place::new(cwd);
     let mut parts = Vec::new();
     for run in &runs {
         while reached
@@ -188,21 +253,17 @@ pub fn parts_with_dirs_in(command: &str, cwd: &str, dialect: Dialect) -> Vec<(St
         {
             reached.pop();
         }
-        let dir = reached.last().map_or(cwd, |(_, dir)| dir.as_str());
-        if let Some(c) = CD_HEAD.captures(&run.text) {
-            if let Some(to) = c.get(1)
-                && to.as_str() != "-"
-            {
-                let moved = change_dir(dir, to.as_str());
-                reached.push((run, moved));
-            }
+        let place = reached.last().map_or(&start, |(_, place)| place);
+        if !CD_HEAD.is_match(&run.text) {
+            parts.push((place.dir_of(&run.text), run.text.clone()));
             continue;
         }
-        let dir = match GIT_C_ARG.captures(&run.text) {
-            Some(c) => change_dir(dir, &c[1]),
-            None => dir.to_string(),
-        };
-        parts.push((dir, run.text.clone()));
+        let mut place = place.clone();
+        place.follow(&run.text);
+        match reached.last_mut() {
+            Some((cd, last)) if cd.scope() == run.scope() => *last = place,
+            _ => reached.push((run, place)),
+        }
     }
     parts
 }
@@ -275,6 +336,74 @@ mod tests {
             at("cd /c/wt && git push && gh pr create --body 'run: cd x'"),
             "/c/wt",
             "cd in quotes"
+        );
+    }
+
+    /// Both ways to follow the folder ([`work_dir`], [`parts_with_dirs`])
+    /// give the folder of the push.
+    #[test]
+    fn follows_a_change_of_folder_however_it_is_written() {
+        let push = |head: &str| head.starts_with("git") && head.contains(" push");
+        for (command, want) in [
+            // `/d` is cmd's option only when a folder follows it.
+            ("cd /d/work/repo && git push", "/d/work/repo"),
+            ("cd /data/x && git push", "/data/x"),
+            ("cd /dev/x && git push", "/dev/x"),
+            ("cd /d && git push", "/d"),
+            ("cd /d C:/x && git push", "C:/x"),
+            ("cd /D \"C:/x y\" && git push", "C:/x y"),
+            ("cd -P /d/x && git push", "/d/x"),
+            ("cd -P && git push", "C:/here"),
+            // Blanks escaped or quoted in part.
+            (r"cd /c/my\ dir && git push", "/c/my dir"),
+            ("cd /c/'my dir'/x && git push", "/c/my dir/x"),
+            (r"cd C:\Users\me && git push", r"C:\Users\me"),
+            ("cd /c/x >/dev/null && git push", "/c/x"),
+            ("cd /c/x>/dev/null && git push", "/c/x"),
+            // git's own options before `-C`.
+            ("git -c k=v -C /c/b push", "/c/b"),
+            ("git -c user.name=\"a b\" -C /c/b push", "/c/b"),
+            ("git --no-pager -c k=v -C '/c/b d' push", "/c/b d"),
+            ("git -C /c/b -c k=v push", "/c/b"),
+            // popd goes back to where pushd left.
+            ("pushd /c/a; ls; popd; git push", "C:/here"),
+            ("cd /c/a; pushd b; popd; git push", "/c/a"),
+            ("pushd /c/a; pushd /c/b; popd; git push", "/c/a"),
+            ("pushd \"$x\"; popd; git push", "C:/here"),
+            ("pushd /c/a; pushd; git push", "C:/here"),
+            ("pushd /c/a; (popd); git push", "/c/a"),
+            ("popd; git push", "C:/here"),
+            ("cdk deploy; git push", "C:/here"),
+            // `&` sends the whole of `a && b` to the background.
+            ("cd /c/a && b & git push", "C:/here"),
+            ("cd /c/a &&\n b &\ngit push", "C:/here"),
+            ("cd /c/a && # why\n b & git push", "C:/here"),
+            ("cd /c/a && (b) & git push", "C:/here"),
+            ("cd /c/a && { b; c; } & git push", "C:/here"),
+            ("if cd /c/a; then b; fi & git push", "C:/here"),
+            ("cd /c/a && git push & cd /c/b", "/c/a"),
+            ("cd /c/a; b & git push", "/c/a"),
+            ("cd /c/a\nb & git push", "/c/a"),
+            ("cd /c/a && { b & }; git push", "/c/a"),
+            ("cd /c/a && if x; then b & fi; git push", "/c/a"),
+            ("(cd /c/a) && git push &", "C:/here"),
+            ("cd /c/a && f() { b & }; git push", "/c/a"),
+            ("bash -c 'cd /c/a && git push' &", "/c/a"),
+        ] {
+            assert_eq!(work_dir(command, "C:/here", push), want, "{command}");
+            let parts = parts_with_dirs(command, "C:/here");
+            let found = parts.iter().find(|(_, c)| push(c)).map(|(d, _)| d.as_str());
+            assert_eq!(found, Some(want), "{command}");
+        }
+        // PowerShell's `&` before a command calls it.
+        assert_eq!(
+            work_dir_in(
+                "cd C:/a && & git push",
+                "C:/here",
+                Dialect::PowerShell,
+                push
+            ),
+            "C:/a"
         );
     }
 

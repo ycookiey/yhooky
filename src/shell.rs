@@ -469,6 +469,20 @@ fn clean_at(part: &str, dialect: Dialect) -> (String, Option<usize>) {
     (rest.to_string(), at)
 }
 
+/// How many groups, loops and branches the words at the start of `part`
+/// open, each closed later by a `}`, `done`, `fi` or `esac`.
+fn opened_by(part: &str) -> usize {
+    let mut words = part.split_whitespace();
+    let mut opened = 0;
+    loop {
+        match words.next() {
+            Some("{" | "if" | "while" | "until" | "for" | "select" | "case") => opened += 1,
+            Some("!" | "time" | "then" | "do" | "else" | "elif") => {}
+            _ => return opened,
+        }
+    }
+}
+
 /// The heredoc whose `<<` is at `i`, as `<<(-?)\s*(['"\\]?)(\w+)\2?` reads
 /// it (`<<<` is a string, not a heredoc).
 fn marker_at(text: &str, i: usize) -> Option<Marker> {
@@ -822,6 +836,15 @@ struct List {
     /// Inside a function's body: its own scope (a `cd` there does not
     /// reach what follows the definition), and how many `{` are open.
     function: Option<(Vec<u32>, usize)>,
+    /// The first entry of the commands joined by `&&`, `||` and `|` being
+    /// read, all of which a `&` after them sends to the background.
+    joined_from: usize,
+    /// Whether what comes next is joined on: nothing was read since a `&&`,
+    /// `||` or `|`.
+    joins: bool,
+    /// Where the commands joined around each open group, loop or branch
+    /// (`a && { b; } &`) began.
+    outer_joined: Vec<usize>,
 }
 
 /// What holds a nested list: the part it is in (`bash <(…)` holds the
@@ -1044,6 +1067,19 @@ impl<'a> Parser<'a> {
         let blanked = unquoted_in(&part, self.dialect);
         let bare = REDIRECT.replace_all(&blanked, " ");
         let closes = matches!(bare.trim(), "" | "}" | "done" | "fi" | "esac");
+        if !raw.trim().is_empty() {
+            list.joins = false;
+            for _ in 0..opened_by(&raw) {
+                list.outer_joined.push(list.joined_from);
+                list.joined_from = self.entries.len();
+            }
+            if closes
+                && !bare.trim().is_empty()
+                && let Some(from) = list.outer_joined.pop()
+            {
+                list.joined_from = from;
+            }
+        }
         // `{ cat <<EOF …; } > s.sh`: what the commands inside print goes
         // elsewhere ([`Parser::printed_is_data`]).
         // And `{ cat <<EOF …; echo; } | bash`: only the last command inside
@@ -1254,6 +1290,9 @@ impl<'a> Parser<'a> {
             piping: false,
             function_next: false,
             function: None,
+            joined_from: self.entries.len(),
+            joins: false,
+            outer_joined: Vec::new(),
         };
         // How many `${` are open: in one, `<<` and `#` are text (`${x/<<EOF/}`,
         // `${x:- #}`).
@@ -1347,6 +1386,7 @@ impl<'a> Parser<'a> {
                             list.last = Some(self.entries.len() - 1);
                         }
                         list.piping = false;
+                        list.joins = false;
                         list.start = self.pos;
                     }
                 },
@@ -1365,6 +1405,7 @@ impl<'a> Parser<'a> {
                 // `|&` pipes standard error too.
                 b'|' if next == Some(b'&') => {
                     self.finish(&mut list, i, scope, true);
+                    list.joins = true;
                     self.pos = i + 2;
                     list.start = self.pos;
                 }
@@ -1377,15 +1418,14 @@ impl<'a> Parser<'a> {
                     if redirect {
                         self.pos = i + 1;
                     } else {
-                        let before = self.entries.len();
                         self.finish(&mut list, i, scope, b == b'|' && !doubled);
-                        // What `&` sends to the background runs in a
-                        // subshell of its own (`cd x & git push`).
-                        if b == b'&' && !doubled && self.entries.len() > before {
-                            let background = self.child(scope);
-                            for entry in &mut self.entries[before..] {
-                                entry.run.scope = background.clone();
-                            }
+                        if b == b'|' || doubled {
+                            list.joins = true;
+                        } else if !list.joins {
+                            // (After a `&&`, a `&` is PowerShell's, which
+                            // calls the command after it.)
+                            self.send_to_background(&list, scope);
+                            list.joined_from = self.entries.len();
                         }
                         self.pos = i + if doubled { 2 } else { 1 };
                         list.start = self.pos;
@@ -1393,6 +1433,8 @@ impl<'a> Parser<'a> {
                 }
                 b';' => {
                     self.finish(&mut list, i, scope, false);
+                    list.joins = false;
+                    list.joined_from = self.entries.len();
                     self.pos = i + 1;
                     list.start = self.pos;
                 }
@@ -1400,12 +1442,36 @@ impl<'a> Parser<'a> {
                 b'\n' if braces > 0 => self.pos = i + 1,
                 b'\n' => {
                     self.finish(&mut list, i, scope, false);
+                    // The line after `a &&` goes on with it.
+                    if !list.joins {
+                        list.joined_from = self.entries.len();
+                    }
                     self.pos = i + 1;
                     self.read_bodies(depth);
                     list.start = self.pos;
                 }
                 _ => self.pos = i + 1,
             }
+        }
+    }
+
+    /// Puts the commands a `&` follows (`cd x && b &`: all those joined
+    /// before it) in a subshell of their own, in the list read in `scope`:
+    /// a `cd` there does not reach what comes after the `&`. The lists
+    /// inside them stay apart from each other.
+    fn send_to_background(&mut self, list: &List, scope: &[u32]) {
+        if self.entries.len() <= list.joined_from {
+            return;
+        }
+        let base = match &list.function {
+            Some((function, _)) => function.len(),
+            None => scope.len(),
+        };
+        let id = self.next_scope;
+        self.next_scope += 1;
+        for entry in &mut self.entries[list.joined_from..] {
+            let at = base.min(entry.run.scope.len());
+            entry.run.scope.insert(at, id);
         }
     }
 
