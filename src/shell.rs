@@ -413,6 +413,39 @@ pub fn unquoted_in(text: &str, dialect: Dialect) -> String {
     blank(text, &spans(text, dialect, false), false)
 }
 
+/// `command` (one command) without its redirections and their targets
+/// (`2>&1`, `> log`, `<<'EOF'`), which are not among the arguments the
+/// program gets.
+pub(crate) fn without_redirects(command: &str, dialect: Dialect) -> String {
+    let blanked = unquoted_in(command, dialect);
+    let starts_word = |at: usize| at == 0 || blanked.as_bytes()[at - 1].is_ascii_whitespace();
+    let mut out = String::with_capacity(command.len());
+    let mut last = 0;
+    for redirect in REDIRECT.find_iter(&blanked) {
+        let mut start = redirect.start();
+        if !starts_word(start) {
+            // The digits end the word before (`part2>log`).
+            start += redirect
+                .as_str()
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .count();
+            // PowerShell's `*>` sends every stream.
+            if dialect == Dialect::PowerShell
+                && blanked[..start].ends_with('*')
+                && starts_word(start - 1)
+            {
+                start -= 1;
+            }
+        }
+        out.push_str(&command[last..start]);
+        out.push(' ');
+        last = redirect.end();
+    }
+    out.push_str(&command[last..]);
+    out
+}
+
 /// One part as a command: continued lines joined, and leading set-up
 /// words removed (found with quotes and substitutions blanked, so
 /// `out=$(git push)` stays whole); empty when nothing is left.

@@ -25,15 +25,16 @@ use crate::input::Input;
 use crate::once;
 use crate::output::Finding;
 use crate::repo::parts_with_dirs_in;
-use crate::shell::Dialect;
+use crate::shell::{Dialect, without_redirects};
 
 const ID: &str = "commit-pathspec-guard";
 
 /// The paths a `git … commit … -- <paths>` part names; None when the part
 /// is not one (or names no path after `--`). Options before `commit`
-/// (`-C <dir>`, `-c <key=value>`) are passed over.
-fn pathspec(head: &str) -> Option<Vec<String>> {
-    let words = words(head);
+/// (`-C <dir>`, `-c <key=value>`) are passed over, and a redirection
+/// (`2>&1`, `<<'EOF'`) is no path.
+fn pathspec(head: &str, dialect: Dialect) -> Option<Vec<String>> {
+    let words = words(&without_redirects(head, dialect));
     let mut rest = words.iter();
     if !matches!(rest.next().map(String::as_str), Some("git" | "git.exe")) {
         return None;
@@ -68,7 +69,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut stop = false;
     for (dir, head) in parts_with_dirs_in(&command, &input.cwd(), dialect) {
-        let Some(paths) = pathspec(&head) else {
+        let Some(paths) = pathspec(&head, dialect) else {
             continue;
         };
         for path in paths {
@@ -121,7 +122,7 @@ mod tests {
 
     #[test]
     fn reads_the_paths_after_the_double_dash() {
-        let paths = |head: &str| pathspec(head);
+        let paths = |head: &str| pathspec(head, Dialect::Bash);
         assert_eq!(
             paths("git commit -m 'a -- b' -- x.md 'y z.md'"),
             Some(vec!["x.md".to_string(), "y z.md".to_string()])
@@ -129,6 +130,26 @@ mod tests {
         assert_eq!(
             paths("git -C d -c core.x=1 commit --amend -- x.md"),
             Some(vec!["x.md".to_string()])
+        );
+        for redirected in [
+            "git commit -m x -- a.md 2>&1",
+            "git commit -m x -- a.md > /dev/null",
+            "git commit -m x -- a.md >/dev/null 2>&1",
+            "git commit -m x -- a.md &> 'the log'",
+            "git commit -m x -- 2> log a.md",
+            "git commit -F - -- a.md <<'EOF'",
+            "git commit -F - -- a.md < msg",
+        ] {
+            assert_eq!(paths(redirected), Some(vec!["a.md".to_string()]));
+        }
+        assert_eq!(
+            paths("git commit -- 'a>b.md' part2>log"),
+            Some(vec!["a>b.md".to_string(), "part2".to_string()])
+        );
+        assert_eq!(paths("git commit -m x -- 2>&1"), None);
+        assert_eq!(
+            pathspec("git commit -m x -- a.md *> $null", Dialect::PowerShell),
+            Some(vec!["a.md".to_string()])
         );
         assert_eq!(paths("git commit -m 'a -- b'"), None);
         assert_eq!(paths("git commit -m x --"), None);
