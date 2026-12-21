@@ -105,6 +105,24 @@ fn state_dir() -> PathBuf {
     tmp.join("claude-push-checked")
 }
 
+/// Stops with what `message` gives the first time `key` is met, remembered
+/// in the folder `state`. Remembered only once the message is made: making
+/// it may take the check past the time limit, and what was not said must
+/// not count as said.
+fn stop_once(state: &Path, key: &str, message: impl FnOnce() -> String) -> Vec<Finding> {
+    let hash = sha1_smol::Sha1::from(key.as_bytes()).digest().to_string();
+    let mark = state.join(&hash[..16]);
+    if mark.exists() {
+        return Vec::new();
+    }
+    let message = message();
+    if fs::create_dir_all(state).is_err() || fs::write(&mark, "").is_err() {
+        // Without a place to remember it, a stop would come back every time.
+        return Vec::new();
+    }
+    vec![Finding::new(ID, Kind::Deny, message)]
+}
+
 pub fn run(input: &Input) -> Vec<Finding> {
     if input.event() != "PreToolUse" || input.tool() != "Bash" {
         return Vec::new();
@@ -141,16 +159,12 @@ pub fn run(input: &Input) -> Vec<Finding> {
         Some(repo) => format!("{session} {repo}"),
         None => format!("{session} {cwd} {command}"),
     };
-    let hash = sha1_smol::Sha1::from(key.as_bytes()).digest().to_string();
-    let state = state_dir();
-    let mark = state.join(&hash[..16]);
-    if mark.exists() {
-        return Vec::new();
-    }
-    if fs::create_dir_all(&state).is_err() || fs::write(&mark, "").is_err() {
-        // Without a place to remember it, a stop would come back every time.
-        return Vec::new();
-    }
+    stop_once(&state_dir(), &key, || checklist(&command, repo.as_deref()))
+}
+
+/// The checks to run before `command` pushes from `repo` (its top level
+/// and HEAD, one per line).
+fn checklist(command: &str, repo: Option<&str>) -> String {
     let autocrlf = match docs::path("git.md") {
         Some(path) => format!(" {path} の手順(コミットした内容で確認する)"),
         None => "、コミットした内容で確認する".to_string(),
@@ -161,16 +175,15 @@ pub fn run(input: &Input) -> Vec<Finding> {
          toolの単体呼び出しで代用しない(例: eslint単体は同じlint scriptの前段oxlintをスキップする)。\
          Windowsのautocrlfでformat:checkが失敗する場合は{autocrlf}。\
          push 先の規則(他の session への通知・ユーザーの了承)も満たしたか。(push後の作業は post-push-reminder が push の直後に通知する)",
-        held_back(&command)
+        held_back(command)
     );
-    // `repo` is the top level and HEAD, one per line.
-    if let Some(root) = repo.as_deref().and_then(|r| r.lines().next())
+    if let Some(root) = repo.and_then(|r| r.lines().next())
         && is_public(Path::new(&windows_path(root)))
         && writing_changed(root)
     {
         message.push_str(&public_review());
     }
-    vec![Finding::new(ID, Kind::Deny, message)]
+    message
 }
 
 fn public_review() -> String {
@@ -232,6 +245,24 @@ mod tests {
         ] {
             assert!(!commits_before_push(command), "{command}");
         }
+    }
+
+    /// Making the message may ask GitHub, which can take the check past the
+    /// hook's time limit: a push that was not told anything is not
+    /// remembered as told.
+    #[test]
+    fn remembers_a_stop_only_once_its_message_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let cut_off = std::panic::catch_unwind(|| {
+            stop_once(&state, "key", || panic!("the time is up"));
+        });
+        assert!(cut_off.is_err());
+        let found = stop_once(&state, "key", || "checks".into());
+        assert_eq!(found.len(), 1, "stopped, as nothing was said before");
+        assert_eq!(found[0].message, "checks");
+        assert!(stop_once(&state, "key", || "checks".into()).is_empty());
+        assert_eq!(stop_once(&state, "other", || "checks".into()).len(), 1);
     }
 
     #[test]
