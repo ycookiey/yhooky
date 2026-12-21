@@ -215,6 +215,66 @@ expect = "quiet"
 command = 'rm -rf {plain,dist}'
 
 [[case]]
+name = "eval"
+rule = "rm-junction-guard"
+expect = "deny"
+command = "eval \"ls; rm -rf app\""
+
+[[case]]
+name = "eval-words"
+rule = "rm-junction-guard"
+expect = "deny"
+command = "eval rm -rf app"
+
+[[case]]
+name = "trap"
+rule = "rm-junction-guard"
+expect = "deny"
+command = "trap 'ls; rm -rf app' EXIT"
+
+[[case]]
+name = "piped-to-a-shell"
+rule = "rm-junction-guard"
+expect = "deny"
+command = "echo 'ls; rm -rf app' | bash"
+
+[[case]]
+name = "printed-to-a-shell"
+rule = "rm-junction-guard"
+expect = "deny"
+command = "printf 'ls\\nrm -rf app\\n' | sh -s"
+
+[[case]]
+name = "cd-back"
+rule = "rm-junction-guard"
+expect = "deny"
+command = "cd plain; cd -; rm -rf app"
+
+[[case]]
+name = "pushd-back"
+rule = "rm-junction-guard"
+expect = "deny"
+command = "pushd plain; pushd; rm -rf app"
+
+[[case]]
+name = "eval-plain"
+rule = "rm-junction-guard"
+expect = "quiet"
+command = "eval 'rm -rf plain'"
+
+[[case]]
+name = "printed"
+rule = "rm-junction-guard"
+expect = "quiet"
+command = "echo 'ls; rm -rf app'"
+
+[[case]]
+name = "another-machine"
+rule = "rm-junction-guard"
+expect = "quiet"
+command = "ssh h 'ls; rm -rf app'"
+
+[[case]]
 name = "empty-name"
 rule = "rm-junction-guard"
 expect = "quiet"

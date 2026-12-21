@@ -8,17 +8,22 @@
 //! and the folder each runs in are those src/shell.rs and src/repo.rs read,
 //! so an rm in a commit message is none, and a target is looked for where
 //! the `cd` before it leads. Targets whose place cannot be read (variables,
-//! globs, backquotes) are let through.
+//! globs, backquotes) are let through. Text that `eval`, `trap` or a shell
+//! at the end of a pipe runs is read as well; text given to another program
+//! (`ssh`, `python -c`) is not.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 use super::git_add_own::names_program;
 use crate::docs;
 use crate::input::Input;
 use crate::output::{Finding, Kind};
 use crate::repo::{parts_with_dirs, resolve};
-use crate::shell::{Dialect, split_words, without_redirects};
+use crate::shell::{Dialect, split_words, unquoted_in, without_redirects};
 use crate::text::windows_path;
 
 const ID: &str = "rm-junction-guard";
@@ -140,6 +145,56 @@ fn folder(cwd: &str, dir: &str, target: &str) -> Option<PathBuf> {
     is_real_dir(&path).then_some(path)
 }
 
+/// What `head` gives the shell to run as text: the words of `eval`, the
+/// first one of `trap`, and what `echo` or `printf` prints when a shell in
+/// the same command reads its script from stdin (`is_piped`).
+fn script_in(head: &str, is_piped: bool) -> Option<String> {
+    let mut words = split_words(head, " ()&;'\"").into_iter();
+    match words.next()?.as_str() {
+        "eval" => Some(words.collect::<Vec<_>>().join(" ")),
+        "trap" => words.next(),
+        "echo" | "printf" if is_piped => {
+            let text = words.collect::<Vec<_>>().join(" ");
+            Some(text.replace("\\n", "\n"))
+        }
+        _ => None,
+    }
+}
+
+/// The first target of a recursive `rm` in `command`, run in `cwd`, that
+/// holds node_modules. `depth` is how far text that is run as a command
+/// (`script_in`) is followed.
+fn found_in(command: &str, cwd: &str, depth: usize) -> Option<String> {
+    /// A shell that reads its script from stdin.
+    static STDIN_SHELL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:\S*/)?(?:ba|z|da)?sh(?:\s+-s)?(?:\s|$)").unwrap());
+    /// A move to a folder that src/repo.rs does not follow.
+    static MOVE_BACK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)\b(?:cd\s+-|pushd|(?:pushd|popd)\s+[+-]\d+)\s*(?:$|[;&|)}])").unwrap()
+    });
+    let parts = parts_with_dirs(command, cwd);
+    let is_piped = parts.iter().any(|(_, head)| STDIN_SHELL.is_match(head));
+    // With one, the folder the call started in is looked at too.
+    let is_unsure = MOVE_BACK.is_match(&unquoted_in(command, Dialect::Bash));
+    for (dir, head) in &parts {
+        for target in removed(head).iter().flat_map(|word| expanded(word)) {
+            let holds = |dir: &str| {
+                folder(cwd, dir, &target).is_some_and(|path| holds_node_modules(&path, 3))
+            };
+            if holds(dir) || is_unsure && holds(cwd) {
+                return Some(target);
+            }
+        }
+        if depth > 0
+            && let Some(script) = script_in(head, is_piped)
+            && let Some(target) = found_in(&script, dir, depth - 1)
+        {
+            return Some(target);
+        }
+    }
+    None
+}
+
 pub fn run(input: &Input) -> Vec<Finding> {
     if input.event() != "PreToolUse" || input.tool() != "Bash" {
         return Vec::new();
@@ -152,24 +207,20 @@ pub fn run(input: &Input) -> Vec<Finding> {
         cwd if cwd.is_empty() => ".".to_string(),
         cwd => cwd,
     };
-    for (dir, head) in parts_with_dirs(&command, &cwd) {
-        for target in removed(&head).iter().flat_map(|word| expanded(word)) {
-            if folder(&cwd, &dir, &target).is_some_and(|path| holds_node_modules(&path, 3)) {
-                let see = docs::pointer(
-                    "詳細 ",
-                    "git.md",
-                    " の「部分 stage の単独検証と worktree の後片付け」",
-                );
-                let reason = format!(
-                    "rm -r の対象 {target} は node_modules を含む。pnpm の node_modules の junction を rm がたどると、\
-                     link: 依存先(兄弟の checkout 等)まで削除しうる。cmd //c \"rmdir /s /q C:\\\\path\" で削除する\
-                     (junction はリンクだけが削除される)。{see}"
-                );
-                return vec![Finding::new(ID, Kind::Deny, reason)];
-            }
-        }
-    }
-    Vec::new()
+    let Some(target) = found_in(&command, &cwd, 2) else {
+        return Vec::new();
+    };
+    let see = docs::pointer(
+        "詳細 ",
+        "git.md",
+        " の「部分 stage の単独検証と worktree の後片付け」",
+    );
+    let reason = format!(
+        "rm -r の対象 {target} は node_modules を含む。pnpm の node_modules の junction を rm がたどると、\
+         link: 依存先(兄弟の checkout 等)まで削除しうる。cmd //c \"rmdir /s /q C:\\\\path\" で削除する\
+         (junction はリンクだけが削除される)。{see}"
+    );
+    vec![Finding::new(ID, Kind::Deny, reason)]
 }
 
 #[cfg(test)]
