@@ -483,7 +483,9 @@ fn evaluate(rule: &RuleDef, input: &Input, repo: &Repo) -> Option<Finding> {
         return None;
     }
     for (field, want) in &rule.equals {
-        if input.text(field) != *want {
+        // `text` gives a `false` as "", which `equals = ""` goes by.
+        let is_false = want == "false" && input.get(field) == Some(&serde_json::Value::Bool(false));
+        if input.text(field) != *want && !is_false {
             return None;
         }
     }
@@ -690,6 +692,25 @@ mod tests {
         assert!(with("sed", "x", |r| r.transform = vec!["slashes".into()]).is_err());
         assert!(with("sed", "x", |r| r.all.clear()).is_err());
         assert!(with("sed", "x", |r| r.action = "deny-once".into()).is_err());
+    }
+
+    #[test]
+    fn equals_false_is_a_false_that_is_given() {
+        let holds = |want: &str, json: &str| {
+            let mut r = rule("context", None);
+            r.equals = BTreeMap::from([("on".to_string(), want.to_string())]);
+            evaluate(&r, &Input::parse(json).unwrap(), &Repo::default()).is_some()
+        };
+        assert!(holds("false", r#"{"on":false}"#));
+        assert!(holds("false", r#"{"on":"false"}"#));
+        assert!(!holds("false", r#"{"on":true}"#));
+        assert!(!holds("false", r#"{"on":null}"#));
+        assert!(!holds("false", "{}"));
+        assert!(holds("true", r#"{"on":true}"#));
+        // "" is still what is false or not there.
+        for json in [r#"{"on":false}"#, r#"{"on":null}"#, "{}"] {
+            assert!(holds("", json), "{json}");
+        }
     }
 
     fn also(fields: &[&str], all: &[&str], none: &[&str], transform: &[&str]) -> AlsoDef {

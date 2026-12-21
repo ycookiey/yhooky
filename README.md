@@ -107,7 +107,7 @@ Other fields:
 
 | Field | Meaning |
 |---|---|
-| `equals` | The field's value equals this string (compared in the form `jq -r` prints). Example: `{ "tool_input.run_in_background" = "true" }` |
+| `equals` | The field's value equals this string (compared in the form `jq -r` prints). Example: `{ "tool_input.run_in_background" = "true" }`. `""` holds for a field that is missing, `null` or `false`; `"false"` only for one given as `false` |
 | `transform` | Changes the text before matching: `slashes` (`\` to `/`), `squeeze-slashes` (runs of `/` to one) |
 | `also` | Further conditions, each on fields of its own (`fields`, `all`, `none`, `transform`, as above); every one must hold as well. Use it when a rule on one field must look at another, such as a rule on text written to a file that leaves out Markdown files. Example: `[{ fields = ["tool_input.file_path"], none = ['[.]md$'] }]`. A field that is missing reads as empty, so `none` holds and a pattern in `all` does not |
 | `repo_dir_in` | The folder the command works in (the last `git -C <dir>`, else the last `cd <dir>`, else the hook's cwd) is one of these |
