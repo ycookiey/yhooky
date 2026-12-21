@@ -1,6 +1,7 @@
 //! yhooky hook                 run as a hook: input on stdin, answer on stdout
 //! yhooky explain              what each rule finds for the input on stdin, as JSON lines
-//! yhooky check                read every rule file and report the ones that cannot be used
+//! yhooky check                read every rule file and report the rules that cannot be used,
+//!                             or whose action has no effect at their event
 //! yhooky text-lint <file>...  check files as text to be sent or published, like a linter
 //!                             in CI (src/text_lint.rs); exits 1 when anything is found,
 //!                             2 when no file is given or one cannot be read
@@ -108,6 +109,11 @@ fn check() -> ExitCode {
             bad.push(format!("unknown builtin {name}"));
         }
     }
+    let doubts = rules.doubts();
+    for note in &doubts.notes {
+        yhooky::outln!("note: {note}");
+    }
+    bad.extend(doubts.problems);
     for problem in &bad {
         yhooky::outln!("problem: {problem}");
     }

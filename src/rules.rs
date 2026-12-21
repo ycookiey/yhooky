@@ -184,6 +184,33 @@ impl Rules {
         }
     }
 
+    /// The rules that are read but cannot do what they say, for `yhooky
+    /// check`: `problems`, for an action that has no effect at its event or
+    /// an event written in another case, and `notes`, for an event not known
+    /// here (Claude Code may have added it). Each line starts with the
+    /// rule's id. A hook runs these rules as they are.
+    pub fn doubts(&self) -> Doubts {
+        let mut doubts = Doubts::default();
+        for rule in &self.rules {
+            let event = rule.event.as_str();
+            if EVENTS.contains(&event) {
+                if let Some(why) = without_effect(event, &rule.action) {
+                    doubts.problems.push(format!("{}: {why}", rule.id));
+                }
+            } else if let Some(meant) = EVENTS.iter().find(|e| e.eq_ignore_ascii_case(event)) {
+                doubts.problems.push(format!(
+                    "{}: event {event} never comes; the event is {meant}",
+                    rule.id
+                ));
+            } else {
+                doubts
+                    .notes
+                    .push(format!("{}: event {event} is not one known here", rule.id));
+            }
+        }
+        doubts
+    }
+
     /// What the rules for `input`'s event find, in order.
     pub fn run(&self, input: &Input) -> Vec<Finding> {
         let event = input.event();
@@ -207,6 +234,68 @@ impl Rules {
         }
         found
     }
+}
+
+/// What [`Rules::doubts`] finds.
+#[derive(Default)]
+pub struct Doubts {
+    pub problems: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+/// The events Claude Code gives hooks (<https://code.claude.com/docs/en/hooks>),
+/// and the one `yhooky text-lint` gives.
+const EVENTS: [&str; 36] = [
+    "SessionStart",
+    "Setup",
+    "UserPromptSubmit",
+    "UserPromptExpansion",
+    "PreSkillShellCommand",
+    "PreToolUse",
+    "PermissionRequest",
+    "PermissionDenied",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "PostToolBatch",
+    "Notification",
+    "MessageDisplay",
+    "SubagentStart",
+    "SubagentStop",
+    "TaskCreated",
+    "TaskCompleted",
+    "Stop",
+    "StopFailure",
+    "Interrupt",
+    "TeammateIdle",
+    "InstructionsLoaded",
+    "ConfigChange",
+    "CwdChanged",
+    "DirectoryAdded",
+    "FileChanged",
+    "WorktreeCreate",
+    "WorktreeRemove",
+    "PreCompact",
+    "PostCompact",
+    "PreModelSwitch",
+    "PostModelSwitch",
+    "Elicitation",
+    "ElicitationResult",
+    "SessionEnd",
+    crate::text_lint::EVENT,
+];
+
+/// Why a rule with `action` cannot do what it says at `event`, going by the
+/// answer given there ([`crate::output::answer`]): a call is refused only
+/// before it runs, and only a Stop is blocked.
+fn without_effect(event: &str, action: &str) -> Option<String> {
+    let takes = match event {
+        crate::text_lint::EVENT => return None,
+        "PreToolUse" => "context, context-once, deny, deny-once or rewrite-command",
+        "Stop" | "SubagentStop" => "block, context or context-once",
+        _ => "context or context-once",
+    };
+    let taken = takes.split([',', ' ']).any(|word| word == action);
+    (!taken).then(|| format!("action {action} does not work at {event}, which takes {takes}"))
 }
 
 /// A rule file that does not read as a whole, read one rule at a time: what

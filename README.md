@@ -267,7 +267,7 @@ In a `yhooky test` case file, give the event in the case's input: `input = { hoo
 ```sh
 yhooky hook                   # run as a hook: input on stdin, answer on stdout
 yhooky explain                # for the input on stdin, print what each rule returns, as JSON lines
-yhooky check                  # read the rule files and report the ones that cannot be used
+yhooky check                  # read the rule files and report the rules that cannot be used, or whose action has no effect at their event
 yhooky test <cases.toml>...   # check rules against example inputs (format in src/cases.rs)
 yhooky text-lint <file>...    # check draft files with the TextLint rules and the built-in word checks; exits 1 when anything is found, 2 when a file cannot be read
 yhooky language-check <f>     # list the turns of past transcripts that language-guard would stop

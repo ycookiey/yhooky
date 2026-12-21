@@ -1,4 +1,6 @@
-//! What a mistake in a rule file costs.
+//! What a mistake in a rule file costs, and what `yhooky check` says of it.
+
+use std::process::{Command, Output};
 
 use yhooky::rules::Rules;
 
@@ -60,4 +62,77 @@ fn a_rule_that_cannot_be_read_costs_only_itself() {
     let rules = load(&format!("{GOOD}\n[[rule]\n"));
     assert!(rules.rules.is_empty());
     assert_eq!(rules.problems.len(), 1);
+}
+
+/// `yhooky check` for a rule file that holds `rules`.
+fn check(rules: &str) -> (bool, String) {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".claude").join("hooks").join("rules");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("r.toml"), rules).unwrap();
+    let out: Output = Command::new(env!("CARGO_BIN_EXE_yhooky"))
+        .arg("check")
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .output()
+        .unwrap();
+    (out.status.success(), String::from_utf8(out.stdout).unwrap())
+}
+
+fn rule(event: &str, action: &str) -> String {
+    format!(
+        "[[rule]]\nid = \"r\"\nevent = \"{event}\"\nfields = [\"x\"]\nall = [\"y\"]\naction = \"{action}\"\nmessage = \"m\"\n"
+    )
+}
+
+#[test]
+fn check_reports_an_action_its_event_does_not_take() {
+    for (event, action) in [
+        ("Stop", "deny"),
+        ("Stop", "deny-once"),
+        ("SubagentStop", "deny"),
+        ("PreToolUse", "block"),
+        ("PostToolUse", "deny"),
+        ("PostToolUse", "deny-once"),
+        ("PostToolUse", "block"),
+        ("UserPromptSubmit", "block"),
+        ("PreTooluse", "deny"),
+        ("stop", "block"),
+    ] {
+        let (ok, out) = check(&rule(event, action));
+        assert!(!ok, "{event} {action}: {out}");
+        assert!(out.contains("problem: r: "), "{event} {action}: {out}");
+    }
+    for (event, action) in [
+        ("Stop", "block"),
+        ("Stop", "context"),
+        ("Stop", "context-once"),
+        ("PreToolUse", "context"),
+        ("PreToolUse", "context-once"),
+        ("PreToolUse", "deny"),
+        ("PreToolUse", "deny-once"),
+        ("PostToolUse", "context"),
+        ("PostToolUseFailure", "context"),
+        ("UserPromptSubmit", "context-once"),
+        ("SessionStart", "context"),
+        ("TextLint", "deny"),
+        ("TextLint", "block"),
+    ] {
+        let (ok, out) = check(&rule(event, action));
+        assert!(ok, "{event} {action}: {out}");
+        assert!(!out.contains("note: "), "{event} {action}: {out}");
+    }
+    // Claude Code adds events, so a name not known is only noted.
+    let (ok, out) = check(&rule("PreToolUze", "deny"));
+    assert!(ok, "{out}");
+    assert!(out.contains("note: r: "), "{out}");
+}
+
+/// The report is `check`'s alone: a hook runs such a rule as before.
+#[test]
+fn a_rule_check_reports_is_still_loaded() {
+    let rules = load(&rule("PreToolUse", "block"));
+    assert_eq!(ids(&rules), ["r"]);
+    assert!(rules.problems.is_empty());
 }
