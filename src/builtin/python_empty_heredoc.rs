@@ -54,6 +54,12 @@ static PYTHON_LATER: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// python right after `if` or `!`, which go on by its exit status.
+static PYTHON_TESTED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:^|[\s;&|(){}])(?:if|!)\s+(?:[^\s'\x22`()]*/)?(?:python[0-9.]*|py)(?:\.exe)?\s")
+        .unwrap()
+});
+
 /// The end of the `-` in a command that reads its script from stdin.
 fn stdin_dash_end(run: &Run) -> Option<usize> {
     PYTHON_STDIN
@@ -147,7 +153,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
             }
             _ => {
                 stop = true;
-                by_status |= BRANCHES.is_match(&unquoted);
+                by_status |= PYTHON_TESTED.is_match(&unquoted);
             }
         }
     }
@@ -261,6 +267,12 @@ mod tests {
             assert!(found[0].edits.is_empty(), "{command}");
             assert!(found[0].message.contains("if・while・!"), "{command}");
         }
+        // An `if` elsewhere has no part in it.
+        let command = "timeout 5 python - <<'EOF'\nEOF\nif a; then echo b; fi";
+        let session = format!("status-no-{}", std::process::id());
+        let found = run(&input(command, &session));
+        assert!(found[0].edits.is_empty());
+        assert!(!found[0].message.contains("if・while・!"));
     }
 
     #[test]
