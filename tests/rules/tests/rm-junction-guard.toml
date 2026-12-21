@@ -1,5 +1,6 @@
 [setup]
-files = { "app/node_modules/a/index.js" = "", "deep/x/y/node_modules/b.js" = "", "deeper/x/y/z/node_modules/c.js" = "", "plain/a.txt" = "" }
+files = { "app/node_modules/a/index.js" = "", "deep/x/y/node_modules/b.js" = "", "deeper/x/y/z/node_modules/c.js" = "", "plain/a.txt" = "", "a b/node_modules/d.js" = "", "home/proj/node_modules/e.js" = "" }
+env = { HOME = "{root_win}/home" }
 cwd = "{root_win}"
 
 [[case]]
@@ -62,3 +63,177 @@ name = "after-and"
 rule = "rm-junction-guard"
 expect = "deny"
 command = "ls && rm -rf app"
+
+[[case]]
+name = "cd-into-the-folder"
+rule = "rm-junction-guard"
+expect = "deny"
+command = 'cd deep/x && rm -rf y'
+
+[[case]]
+name = "cd-with-a-blank"
+rule = "rm-junction-guard"
+expect = "deny"
+command = "cd 'a b' && rm -rf node_modules"
+
+[[case]]
+name = "quoted-blank"
+rule = "rm-junction-guard"
+expect = "deny"
+command = 'rm -rf "a b/node_modules"'
+
+[[case]]
+name = "escaped-blank"
+rule = "rm-junction-guard"
+expect = "deny"
+command = 'rm -rf a\ b/node_modules'
+
+[[case]]
+name = "group"
+rule = "rm-junction-guard"
+expect = "deny"
+command = '{ rm -rf app/node_modules; }'
+
+[[case]]
+name = "assignment-before"
+rule = "rm-junction-guard"
+expect = "deny"
+command = 'X=1 rm -rf app/node_modules'
+
+[[case]]
+name = "not"
+rule = "rm-junction-guard"
+expect = "deny"
+command = '! rm -rf app/node_modules'
+
+[[case]]
+name = "if"
+rule = "rm-junction-guard"
+expect = "deny"
+command = 'if rm -rf app; then echo done; fi'
+
+[[case]]
+name = "sudo"
+rule = "rm-junction-guard"
+expect = "deny"
+command = 'sudo rm -rf app'
+
+[[case]]
+name = "backslash-before"
+rule = "rm-junction-guard"
+expect = "deny"
+command = '\rm -rf app/node_modules'
+
+[[case]]
+name = "by-path"
+rule = "rm-junction-guard"
+expect = "deny"
+command = '/bin/rm -rf app/node_modules'
+
+[[case]]
+name = "home"
+rule = "rm-junction-guard"
+expect = "deny"
+command = 'rm -rf ~/proj/node_modules'
+
+[[case]]
+name = "braces"
+rule = "rm-junction-guard"
+expect = "deny"
+command = 'rm -rf app/{node_modules,dist}'
+
+[[case]]
+name = "braces-nested"
+rule = "rm-junction-guard"
+expect = "deny"
+command = 'rm -rf {plain,{x,app}}'
+
+[[case]]
+name = "given-to-a-shell"
+rule = "rm-junction-guard"
+expect = "deny"
+command = "bash -c 'cd app && rm -rf node_modules'"
+
+[[case]]
+name = "after-double-dash"
+rule = "rm-junction-guard"
+expect = "deny"
+command = 'rm -r -- app'
+
+[[case]]
+name = "continued-line"
+rule = "rm-junction-guard"
+expect = "deny"
+command = "rm -rf \\\n  app"
+
+[[case]]
+name = "redirected"
+rule = "rm-junction-guard"
+expect = "deny"
+command = 'rm -rf app 2>/dev/null'
+
+[[case]]
+name = "cd-that-fails"
+rule = "rm-junction-guard"
+expect = "deny"
+command = 'cd missing; rm -rf app'
+
+[[case]]
+name = "cd-elsewhere"
+rule = "rm-junction-guard"
+expect = "quiet"
+command = 'cd plain && rm -rf app'
+
+[[case]]
+name = "continued-line-plain"
+rule = "rm-junction-guard"
+expect = "quiet"
+command = "rm -rf \\\n  plain"
+
+[[case]]
+name = "commit-message"
+rule = "rm-junction-guard"
+expect = "quiet"
+command = 'git commit -m "fix; rm -rf app"'
+
+[[case]]
+name = "heredoc-body"
+rule = "rm-junction-guard"
+expect = "quiet"
+command = "cat > n.md <<'EOF'\nrm -rf app\nEOF"
+
+[[case]]
+name = "comment"
+rule = "rm-junction-guard"
+expect = "quiet"
+command = "echo 'x' # (rm -rf app)"
+
+[[case]]
+name = "braces-plain"
+rule = "rm-junction-guard"
+expect = "quiet"
+command = 'rm -rf {plain,dist}'
+
+[[case]]
+name = "empty-name"
+rule = "rm-junction-guard"
+expect = "quiet"
+command = 'rm -rf ""'
+
+[[case]]
+name = "placeholder"
+rule = "rm-junction-guard"
+expect = "quiet"
+command = "ls | xargs -I{} sh -c 'rm -rf {}'"
+
+[[case]]
+name = "option-after-double-dash"
+rule = "rm-junction-guard"
+expect = "quiet"
+command = 'rm -- -r app'
+
+[[case]]
+name = "another-program"
+rule = "rm-junction-guard"
+expect = "quiet"
+command = './confirm -rf app'

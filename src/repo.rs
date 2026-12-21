@@ -75,19 +75,7 @@ static GIT_C_ARG: LazyLock<Regex> = LazyLock::new(|| {
 /// with a backslash as blanks. Other backslashes stay, as they are the
 /// separators of a Windows path.
 fn unquoted_word(word: &str) -> String {
-    let mut out = String::with_capacity(word.len());
-    let mut quote = None;
-    let mut chars = word.chars().peekable();
-    while let Some(c) = chars.next() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => out.push(c),
-            None if c == '"' || c == '\'' => quote = Some(c),
-            None if c == '\\' && chars.peek() == Some(&' ') => {}
-            None => out.push(c),
-        }
-    }
-    out
+    crate::shell::split_words(word, " ").concat()
 }
 
 /// Where the reading of a command is: the folder reached, and the ones

@@ -40,34 +40,7 @@ const ID: &str = "git-add-own-check";
 
 /// The words of a command, split at spaces outside quotes, quotes taken off.
 pub(crate) fn words(head: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut word = String::new();
-    let mut quote = None;
-    let mut started = false;
-    for ch in head.chars() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) => word.push(ch),
-            None if ch == '"' || ch == '\'' => {
-                quote = Some(ch);
-                started = true;
-            }
-            None if ch.is_whitespace() => {
-                if started {
-                    out.push(std::mem::take(&mut word));
-                    started = false;
-                }
-            }
-            None => {
-                word.push(ch);
-                started = true;
-            }
-        }
-    }
-    if started {
-        out.push(word);
-    }
-    out
+    crate::shell::split_words(head, "")
 }
 
 /// Whether the first word of a command names the program `name`, also by

@@ -413,6 +413,46 @@ pub fn unquoted_in(text: &str, dialect: Dialect) -> String {
     blank(text, &spans(text, dialect, false), false)
 }
 
+/// The words of `command` (one command), split at blanks outside quotes,
+/// quotes taken off. A backslash before one of the characters `escaped`
+/// is taken off too; before others it stays, as it is the separator of a
+/// Windows path.
+pub(crate) fn split_words(command: &str, escaped: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut quote = None;
+    let mut started = false;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => word.push(ch),
+            None if ch == '\\' && chars.peek().is_some_and(|next| escaped.contains(*next)) => {
+                word.extend(chars.next());
+                started = true;
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                started = true;
+            }
+            None if ch.is_whitespace() => {
+                if started {
+                    out.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            None => {
+                word.push(ch);
+                started = true;
+            }
+        }
+    }
+    if started {
+        out.push(word);
+    }
+    out
+}
+
 /// `command` (one command) without its redirections and their targets
 /// (`2>&1`, `> log`, `<<'EOF'`), which are not among the arguments the
 /// program gets.

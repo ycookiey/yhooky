@@ -4,29 +4,24 @@
 //! `rm -r` can follow them and delete what they point to (the checkout a
 //! `link:` dependency names). A recursive rm whose target is, or holds
 //! within three levels, a node_modules folder is refused, pointing to
-//! `cmd //c "rmdir /s /q ..."`, which removes only the link. Targets whose
-//! place cannot be read (variables, globs, backquotes) are let through.
+//! `cmd //c "rmdir /s /q ..."`, which removes only the link. The commands
+//! and the folder each runs in are those src/shell.rs and src/repo.rs read,
+//! so an rm in a commit message is none, and a target is looked for where
+//! the `cd` before it leads. Targets whose place cannot be read (variables,
+//! globs, backquotes) are let through.
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
 
-use regex::Regex;
-
+use super::git_add_own::names_program;
 use crate::docs;
 use crate::input::Input;
 use crate::output::{Finding, Kind};
-use crate::text::{any_line, matches, windows_path};
+use crate::repo::{parts_with_dirs, resolve};
+use crate::shell::{Dialect, split_words, without_redirects};
+use crate::text::windows_path;
 
 const ID: &str = "rm-junction-guard";
-const START: &str = r"(^|[;&|(]|then|do|else)[[:space:]]*";
-
-static RM: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!("{START}rm[[:space:]]")).unwrap());
-static CALL: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!("{START}rm[[:space:]][^;&|]*")).unwrap());
-static HEAD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([;&|(]|then|do|else)?[[:space:]]*rm[[:space:]]+").unwrap());
 
 /// Whether `dir` is, or holds within `depth` levels, a folder named
 /// node_modules. Links are not followed, as `find` does not follow them.
@@ -52,51 +47,114 @@ fn is_real_dir(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_dir())
 }
 
+/// What a recursive `rm` removes, as named; nothing for another command or
+/// an rm that is not recursive.
+fn removed(head: &str) -> Vec<String> {
+    let words = split_words(&without_redirects(head, Dialect::Bash), " ()&;'\"");
+    let mut words = words.into_iter();
+    // `\rm` and `/bin/rm` are rm too.
+    if !words.next().is_some_and(|word| names_program(&word, "rm")) {
+        return Vec::new();
+    }
+    let mut is_recursive = false;
+    let mut options_end = false;
+    let mut targets = Vec::new();
+    for word in words {
+        if options_end || !word.starts_with('-') {
+            targets.push(word);
+        } else if word == "--" {
+            options_end = true;
+        } else if word == "--recursive" {
+            is_recursive = true;
+        } else if !word.starts_with("--") {
+            is_recursive |= word.contains(['r', 'R']);
+        }
+    }
+    if is_recursive { targets } else { Vec::new() }
+}
+
+/// `word` and, when it lists names in braces (`app/{dist,node_modules}`),
+/// what they stand for. The word itself stays, as it may have been quoted.
+fn expanded(word: &str) -> Vec<String> {
+    /// More words than this are not looked at.
+    const MOST: usize = 64;
+    let mut words = vec![word.to_string()];
+    let mut at = 0;
+    while at < words.len() && words.len() < MOST {
+        let named = in_first_braces(&words[at]);
+        words.extend(named);
+        at += 1;
+    }
+    words
+}
+
+/// `word` with its first list in braces replaced by each name in it.
+fn in_first_braces(word: &str) -> Vec<String> {
+    for (open, _) in word.match_indices('{') {
+        let mut depth = 0;
+        let mut from = open + 1;
+        let mut names = Vec::new();
+        for (i, c) in word[open..].char_indices().map(|(i, c)| (open + i, c)) {
+            match c {
+                '{' => depth += 1,
+                ',' if depth == 1 => {
+                    names.push(&word[from..i]);
+                    from = i + 1;
+                }
+                '}' if depth == 1 => {
+                    if names.is_empty() {
+                        break;
+                    }
+                    names.push(&word[from..i]);
+                    return names
+                        .iter()
+                        .map(|name| format!("{}{name}{}", &word[..open], &word[i + 1..]))
+                        .collect();
+                }
+                '}' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// The folder `target` names from `dir`, if it is one and its place can be
+/// read. When `dir` is not there (`cd missing; rm …`), the shell stayed
+/// where it was, so `cwd` is looked in.
+fn folder(cwd: &str, dir: &str, target: &str) -> Option<PathBuf> {
+    if target.is_empty() || target.contains(['$', '*', '`']) {
+        return None;
+    }
+    let dir = if is_real_dir(Path::new(&windows_path(dir))) {
+        dir
+    } else {
+        cwd
+    };
+    let path = resolve(dir, target);
+    // `resolve` keeps the folder for a name it cannot place.
+    if path == dir {
+        return None;
+    }
+    let path = PathBuf::from(windows_path(&path));
+    is_real_dir(&path).then_some(path)
+}
+
 pub fn run(input: &Input) -> Vec<Finding> {
     if input.event() != "PreToolUse" || input.tool() != "Bash" {
         return Vec::new();
     }
     let command = input.command();
-    if !any_line(&RM, &command) {
+    if !command.contains("rm") {
         return Vec::new();
     }
-    let cwd = input.cwd();
-    for call in matches(&CALL, &command) {
-        let words = HEAD.replace(call, "");
-        let mut is_recursive = false;
-        let mut targets = Vec::new();
-        for word in words.split_whitespace() {
-            let word = word.replace(['"', '\''], "");
-            if word == "--recursive" {
-                is_recursive = true;
-            } else if word.starts_with("--") {
-            } else if word.starts_with('-') {
-                is_recursive |= word.contains(['r', 'R']);
-            } else {
-                targets.push(word);
-            }
-        }
-        if !is_recursive {
-            continue;
-        }
-        for target in targets {
-            if target.contains(['$', '*', '`']) {
-                continue;
-            }
-            let bytes = target.as_bytes();
-            let is_absolute = target.starts_with('/')
-                || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':');
-            let path = if is_absolute {
-                PathBuf::from(windows_path(&target))
-            } else {
-                let base = if cwd.is_empty() {
-                    ".".to_string()
-                } else {
-                    windows_path(&cwd)
-                };
-                Path::new(&base).join(&target)
-            };
-            if is_real_dir(&path) && holds_node_modules(&path, 3) {
+    let cwd = match input.cwd() {
+        cwd if cwd.is_empty() => ".".to_string(),
+        cwd => cwd,
+    };
+    for (dir, head) in parts_with_dirs(&command, &cwd) {
+        for target in removed(&head).iter().flat_map(|word| expanded(word)) {
+            if folder(&cwd, &dir, &target).is_some_and(|path| holds_node_modules(&path, 3)) {
                 let see = docs::pointer(
                     "詳細 ",
                     "git.md",
@@ -112,4 +170,31 @@ pub fn run(input: &Input) -> Vec<Finding> {
         }
     }
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_what_a_recursive_rm_removes() {
+        assert_eq!(removed("rm -rf a 'b c' d\\ e 2>&1"), ["a", "b c", "d e"]);
+        assert_eq!(removed("/bin/rm a -r"), ["a"]);
+        assert_eq!(removed("rm --recursive --force -- -a"), ["-a"]);
+        assert_eq!(removed(r"rm -r C:\a\b"), [r"C:\a\b"]);
+        assert!(removed("rm -f a").is_empty());
+        assert!(removed("rm -- -r a").is_empty());
+        assert!(removed("echo rm -r a").is_empty());
+    }
+
+    #[test]
+    fn lists_what_braces_stand_for() {
+        assert_eq!(expanded("a/{b,c}/d"), ["a/{b,c}/d", "a/b/d", "a/c/d"]);
+        assert!(expanded("{a,{b,c}}").contains(&"c".to_string()));
+        assert!(expanded("{a}{b,c}").contains(&"{a}c".to_string()));
+        for word in ["a", "{}", "{a}", "{a,b", "a,b}"] {
+            assert_eq!(expanded(word), [word]);
+        }
+        assert!(expanded(&"{a,b}".repeat(40)).len() <= 66);
+    }
 }
