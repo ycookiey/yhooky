@@ -70,13 +70,21 @@ pub(crate) fn words(head: &str) -> Vec<String> {
     out
 }
 
-/// The paths a `git … add …` part names, or nothing when the part is not
-/// one. Options before `add` (`-C <dir>`, `-c <key=value>`) and after it
-/// are passed over; after `--` every word is a path.
+/// Whether the first word of a command names the program `name`, also by
+/// its path or with `.exe` (`/usr/bin/git`, `git.exe`).
+pub(crate) fn names_program(word: &str, name: &str) -> bool {
+    let file = word.rsplit(['/', '\\']).next().unwrap_or(word);
+    file.strip_suffix(".exe").unwrap_or(file) == name
+}
+
+/// The paths a `git … add …` part names (`git stage` is the same command),
+/// or nothing when the part is not one. Options before `add` (`-C <dir>`,
+/// `-c <key=value>`) and after it are passed over; after `--` every word is
+/// a path.
 fn added_paths(head: &str) -> Vec<String> {
     let words = words(head);
     let mut rest = words.iter();
-    if rest.next().map(String::as_str) != Some("git") {
+    if !rest.next().is_some_and(|word| names_program(word, "git")) {
         return Vec::new();
     }
     loop {
@@ -85,7 +93,7 @@ fn added_paths(head: &str) -> Vec<String> {
                 rest.next();
             }
             Some(w) if w.starts_with('-') => {}
-            Some("add") => break,
+            Some("add" | "stage") => break,
             _ => return Vec::new(),
         }
     }
@@ -385,6 +393,22 @@ mod tests {
             assert_eq!(added(command), ["a.md"], "{command}");
         }
         assert!(added("echo if git add a.md").is_empty());
+    }
+
+    #[test]
+    fn reads_an_add_however_git_is_named() {
+        for head in [
+            "/usr/bin/git add a.md",
+            "git.exe add a.md",
+            "\"C:/Program Files/Git/cmd/git.exe\" add a.md",
+            "git stage a.md",
+            "/usr/bin/git -C d -c k=v stage -- a.md",
+        ] {
+            assert_eq!(added_paths(head), ["a.md"], "{head}");
+        }
+        for head in ["legit add a.md", "git-lfs add a.md", "git stash a.md"] {
+            assert!(added_paths(head).is_empty(), "{head}");
+        }
     }
 
     #[test]

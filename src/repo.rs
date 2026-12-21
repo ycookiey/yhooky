@@ -62,10 +62,11 @@ static CD_HEAD: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 /// `git -C <dir>` at the start of a part, after git's other options
-/// (`-c <key=value>` takes a word of its own).
+/// (`-c <key=value>` takes a word of its own). git may be named by its path
+/// or with `.exe`.
 static GIT_C_ARG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"^git(?:\s+-c\s+{WORD}|\s+-[^Cc\s]\S*)*\s+-C\s+({WORD})"
+        r#"^(?:"[^"]*[/\\]|'[^']*[/\\]|[^\s"']*[/\\])?git(?:\.exe)?["']?(?:\s+-c\s+{WORD}|\s+-[^Cc\s]\S*)*\s+-C\s+({WORD})"#
     ))
     .unwrap()
 });
@@ -365,6 +366,7 @@ mod tests {
             ("git -c user.name=\"a b\" -C /c/b push", "/c/b"),
             ("git --no-pager -c k=v -C '/c/b d' push", "/c/b d"),
             ("git -C /c/b -c k=v push", "/c/b"),
+            ("git.exe -C /c/b push", "/c/b"),
             // popd goes back to where pushd left.
             ("pushd /c/a; ls; popd; git push", "C:/here"),
             ("cd /c/a; pushd b; popd; git push", "/c/a"),
