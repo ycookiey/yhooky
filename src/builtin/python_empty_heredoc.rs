@@ -36,11 +36,12 @@ use crate::shell::{self, Dialect, Run};
 
 const ID: &str = "python-empty-heredoc-guard";
 
-/// `python`, its options (`-E`, `-X utf8`, `-3`) and the `-` that makes it
-/// read stdin, at the start of a command. Group 1 is that `-`.
+/// `python`, also by its path (`~/.venv/bin/python`), its options (`-E`,
+/// `-X utf8`, `-3`) and the `-` that makes it read stdin, at the start of a
+/// command. Group 1 is that `-`.
 static PYTHON_STDIN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?:python[0-9.]*|py)(?:\.exe)?(?:\s+-(?:[XW]\s+[^\s-]\S*|[A-Za-z0-9.]+))*\s+(-)(?:\s|$)",
+        r"^(?:[^\s'\x22`()]*/)?(?:python[0-9.]*|py)(?:\.exe)?(?:\s+-(?:[XW]\s+[^\s-]\S*|[A-Za-z0-9.]+))*\s+(-)(?:\s|$)",
     )
     .unwrap()
 });
@@ -48,7 +49,7 @@ static PYTHON_STDIN: LazyLock<Regex> = LazyLock::new(|| {
 /// The same after another word (`if python - <<EOF`, `! python -`).
 static PYTHON_LATER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?:^|[;&|(!{]|\b(?:if|elif|while|until|then|do|else|time))\s*(?:python[0-9.]*|py)(?:\.exe)?(?:\s+-(?:[XW]\s+[^\s-]\S*|[A-Za-z0-9.]+))*\s+-(?:\s|$)",
+        r"(?:^|[;&|(!{]|\b(?:if|elif|while|until|then|do|else|time))\s*(?:[^\s'\x22`()]*/)?(?:python[0-9.]*|py)(?:\.exe)?(?:\s+-(?:[XW]\s+[^\s-]\S*|[A-Za-z0-9.]+))*\s+-(?:\s|$)",
     )
     .unwrap()
 });
@@ -211,6 +212,11 @@ mod tests {
                 "FOO=1 python.exe -E -B - <<-'EOF'\n\t\nEOF",
                 "FOO=1 true <<-'EOF'\n\t\nEOF",
             ),
+            ("/c/Python/python - <<'EOF'\nEOF", "true <<'EOF'\nEOF"),
+            (
+                "~/.venv/bin/python3 -X utf8 - a <<'EOF'\nEOF",
+                "true a <<'EOF'\nEOF",
+            ),
             (
                 "python - <<'A'\nA\npython - <<'B'\nB",
                 "true <<'A'\nA\ntrue <<'B'\nB",
@@ -230,6 +236,8 @@ mod tests {
             "cat <<'EOF'\nEOF",
             "python - < file",
             "echo python - <<'EOF'\nEOF",
+            "/c/Python/python - <<'EOF'\nprint(1)\nEOF",
+            "/c/python/run - <<'EOF'\nEOF",
             "python -",
         ] {
             assert!(run(&input(command, "s")).is_empty(), "{command}");
@@ -242,6 +250,7 @@ mod tests {
             "if python - <<'EOF'\nEOF\nthen echo a; fi",
             "! python - <<'EOF'\nEOF",
             "while python - <<'EOF'\nEOF\ndo echo a; done",
+            "while /usr/bin/python - <<'EOF'\nEOF\ndo echo a; done",
         ]
         .iter()
         .enumerate()
