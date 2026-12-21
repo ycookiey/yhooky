@@ -155,9 +155,14 @@ impl Rules {
     }
 
     fn add_file(&mut self, file: &Path) {
+        let mut problems = Vec::new();
         let parsed = fs::read_to_string(file)
             .map_err(|e| e.to_string())
-            .and_then(|text| toml::from_str::<RuleFile>(&text).map_err(|e| e.to_string()));
+            .and_then(|text| {
+                toml::from_str::<RuleFile>(&text)
+                    .or_else(|_| read_in_parts(&text, &mut problems))
+                    .map_err(|e| e.to_string())
+            });
         match parsed {
             Ok(parsed) => {
                 for name in parsed.builtins {
@@ -168,14 +173,14 @@ impl Rules {
                 for rule in parsed.rule {
                     match check(&rule) {
                         Ok(()) => self.rules.push(rule),
-                        Err(why) => {
-                            self.problems
-                                .push(format!("{}: {}: {why}", file.display(), rule.id))
-                        }
+                        Err(why) => problems.push(format!("{}: {why}", rule.id)),
                     }
                 }
             }
-            Err(why) => self.problems.push(format!("{}: {why}", file.display())),
+            Err(why) => problems.push(why),
+        }
+        for why in problems {
+            self.problems.push(format!("{}: {why}", file.display()));
         }
     }
 
@@ -202,6 +207,45 @@ impl Rules {
         }
         found
     }
+}
+
+/// A rule file that does not read as a whole, read one rule at a time: what
+/// cannot be read (a key that is not known, one that is missing) is left
+/// out with a line in `problems`, and the rest still counts. An error when
+/// the text is not TOML.
+fn read_in_parts(text: &str, problems: &mut Vec<String>) -> Result<RuleFile, toml::de::Error> {
+    let mut read = RuleFile::default();
+    for (key, value) in toml::from_str::<toml::Table>(text)? {
+        let items = match value {
+            toml::Value::Array(items) if key == "builtins" || key == "rule" => items,
+            _ if key == "builtins" || key == "rule" => {
+                problems.push(format!("{key} is not an array"));
+                continue;
+            }
+            _ => {
+                problems.push(format!("unknown field `{key}`"));
+                continue;
+            }
+        };
+        for (at, item) in items.into_iter().enumerate() {
+            if key == "builtins" {
+                match item {
+                    toml::Value::String(name) => read.builtins.push(name),
+                    other => problems.push(format!("builtins: {other} is not a name")),
+                }
+                continue;
+            }
+            let name = match item.get("id").and_then(toml::Value::as_str) {
+                Some(id) => id.to_string(),
+                None => format!("rule {}", at + 1),
+            };
+            match item.try_into::<RuleDef>() {
+                Ok(rule) => read.rule.push(rule),
+                Err(why) => problems.push(format!("{name}: {}", why.to_string().trim_end())),
+            }
+        }
+    }
+    Ok(read)
 }
 
 /// A rule's patterns compile and its action is known.
