@@ -4,7 +4,8 @@
 //! index, so lines staged on their own (`git stage-own-edit`) stop mattering,
 //! and the uncommitted lines another session left in the same file go in
 //! too. The call is let through when every path is one file, named as it is
-//! (no folder, no glob, no pathspec magic) and each file is
+//! (no folder, no glob, no pathspec magic; a file whose name holds `[` counts
+//! when git matches no other file with it) and each file is
 //!
 //! - as in HEAD,
 //! - not tracked by git yet, or
@@ -17,15 +18,18 @@
 //! it: the same command sent again goes through.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::git_add_own::{Tracked, named_file, states_of, words};
-use super::stage_own_edit::{as_last_edited, copy_in, copy_store, mark_key, own_mark, path_hash};
+use super::stage_own_edit::{
+    as_last_edited, copy_in, copy_store, git, mark_key, own_mark, path_hash,
+};
 use crate::input::Input;
 use crate::once;
 use crate::output::Finding;
 use crate::repo::parts_with_dirs_in;
 use crate::shell::{Dialect, without_redirects};
+use crate::text::windows_path;
 
 const ID: &str = "commit-pathspec-guard";
 
@@ -53,6 +57,17 @@ fn pathspec(head: &str, dialect: Dialect) -> Option<Vec<String>> {
     (!paths.is_empty()).then_some(paths)
 }
 
+/// Whether git may take `path`, the name of a file, for other files too: as
+/// a pattern, `app/[id]/page.tsx` also names `app/i/page.tsx`.
+fn matches_more(dir: &str, path: &str) -> bool {
+    path.contains('[')
+        && git(
+            Path::new(&windows_path(dir)),
+            &["ls-files", "--", &windows_path(path)],
+        )
+        .is_none_or(|files| files.lines().count() > 1)
+}
+
 pub fn run(input: &Input) -> Vec<Finding> {
     let dialect = match input.tool().as_str() {
         "Bash" => Dialect::Bash,
@@ -74,8 +89,8 @@ pub fn run(input: &Input) -> Vec<Finding> {
         };
         for path in paths {
             match named_file(&dir, &path) {
-                Some(file) => files.push(file),
-                None => stop = true,
+                Some(file) if !matches_more(&dir, &path) => files.push(file),
+                _ => stop = true,
             }
         }
     }

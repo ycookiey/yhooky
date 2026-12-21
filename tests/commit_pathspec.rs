@@ -67,6 +67,48 @@ impl Setup {
     }
 }
 
+/// A file whose name holds `[` (`app/[id]/page.tsx`) is that file, unless
+/// git would take the name as a pattern for others too.
+#[test]
+fn a_file_named_with_brackets_is_a_file() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = root.path().join("r");
+    let files = ["app/[id]/page.tsx", "lib/[id]/page.tsx", "lib/i/page.tsx"];
+    for file in files {
+        std::fs::create_dir_all(repo.join(file).parent().unwrap()).unwrap();
+        std::fs::write(repo.join(file), "one\n").unwrap();
+    }
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    let s = Setup {
+        cwd: repo.to_string_lossy().replace('\\', "/"),
+        repo: repo.clone(),
+        session: format!("brackets-{}", std::process::id()),
+    };
+    let add = |command: &str| yhooky::builtin::git_add_own::run(&s.input("Bash", command));
+    // As in HEAD.
+    let app = "git commit -m x -- 'app/[id]/page.tsx'";
+    assert!(s.commit(app).is_empty());
+    assert!(
+        s.commit("cd app && git commit -m x -- '[id]/page.tsx'")
+            .is_empty()
+    );
+    assert!(add("git add 'app/[id]/page.tsx'").is_empty());
+    // It commits lib/i/page.tsx as well.
+    let lib = s.commit("git commit -m x -- 'lib/[id]/page.tsx'");
+    assert_eq!(lib.len(), 1);
+    assert!(matches!(lib[0].kind, Kind::Deny));
+    // With changes this session is not known to have made.
+    std::fs::write(repo.join(files[0]), "two\n").unwrap();
+    assert!(matches!(s.commit(app)[0].kind, Kind::Deny));
+    let found = add("git add 'app/[id]/page.tsx'");
+    assert_eq!(found.len(), 1);
+    assert!(matches!(found[0].kind, Kind::Deny));
+    // A name that is no file is a pattern.
+    assert!(add("git add 'app/[ij]*/page.tsx' 'app/[i]d/page.tsx'").is_empty());
+}
+
 #[test]
 fn lets_through_only_files_that_are_surely_the_sessions_own() {
     let root = tempfile::tempdir().unwrap();

@@ -110,9 +110,10 @@ fn added_paths(head: &str) -> Vec<String> {
 }
 
 /// A file a `git add` names, as a full path. None for a folder, a glob or
-/// a path that is no file.
+/// a path that is no file. A name with `[` is a glob only when there is no
+/// such file (`app/[id]/page.tsx`).
 pub(crate) fn named_file(dir: &str, path: &str) -> Option<PathBuf> {
-    if path.contains(['*', '?', '[']) {
+    if path.contains(['*', '?']) {
         return None;
     }
     let full = PathBuf::from(windows_path(&resolve(dir, path).replace('\\', "/")));
