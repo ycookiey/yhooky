@@ -141,6 +141,8 @@ pub fn answer(event: &str, findings: &[Finding]) -> Option<Value> {
 /// rewrites are left out (they say what was done). Edits that do not fit
 /// the command (they overlap, or what they expect is not there) stop the
 /// call instead: a changed command that is not the one meant must not run.
+/// So do edits of an input that had to be repaired to be read
+/// ([`Input::from_bytes`]), as its text is not the text sent.
 pub fn answer_for(input: &Input, findings: &[Finding]) -> Option<Value> {
     let event = input.event();
     let rewrites = findings.iter().any(|f| !f.edits.is_empty());
@@ -157,7 +159,8 @@ pub fn answer_for(input: &Input, findings: &[Finding]) -> Option<Value> {
     }
     let edits: Vec<Edit> = findings.iter().flat_map(|f| f.edits.clone()).collect();
     let command = input.command();
-    let Some(changed) = apply_edits(&command, &edits) else {
+    let changed = apply_edits(&command, &edits).filter(|_| !input.repaired);
+    let Some(changed) = changed else {
         let mut stopped: Vec<Finding> = findings
             .iter()
             .filter(|f| f.edits.is_empty())

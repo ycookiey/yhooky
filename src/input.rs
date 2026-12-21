@@ -2,9 +2,41 @@
 
 use serde_json::Value;
 
+/// `json` with each escaped surrogate that has no other half replaced by
+/// U+FFFD. An escaped backslash before a `u` is text and stays.
+fn without_half_pairs(json: &str) -> String {
+    // The code of the `\uXXXX` that `text` starts with.
+    let unit = |text: &str| {
+        let hex = text.strip_prefix("\\u")?.get(..4)?;
+        u32::from_str_radix(hex, 16).ok()
+    };
+    let mut out = String::with_capacity(json.len());
+    let mut rest = json;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let taken = match unit(rest) {
+            Some(0xd800..=0xdbff) if matches!(unit(&rest[6..]), Some(0xdc00..=0xdfff)) => 12,
+            Some(0xd800..=0xdfff) => {
+                out.push(char::REPLACEMENT_CHARACTER);
+                rest = &rest[6..];
+                continue;
+            }
+            _ => 1 + rest[1..].chars().next().map_or(0, char::len_utf8),
+        };
+        out.push_str(&rest[..taken]);
+        rest = &rest[taken..];
+    }
+    out.push_str(rest);
+    out
+}
+
 pub struct Input {
     pub raw: String,
     pub json: Value,
+    /// Whether characters had to be replaced for the input to be read (see
+    /// [`Input::from_bytes`]), so that its text is not quite the text sent.
+    pub repaired: bool,
 }
 
 impl Input {
@@ -13,7 +45,25 @@ impl Input {
         Some(Self {
             raw: raw.to_string(),
             json,
+            repaired: false,
         })
+    }
+
+    /// The input as it came on stdin. One damaged character in any field
+    /// must not turn every rule off, so a byte order mark is passed over,
+    /// and a byte that is not UTF-8 or half of an escaped surrogate pair
+    /// (which a JSON reader refuses) is read as U+FFFD. None when it is not
+    /// JSON even so.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+        let text = String::from_utf8_lossy(bytes);
+        if let Some(mut input) = Self::parse(&text) {
+            input.repaired = matches!(text, std::borrow::Cow::Owned(_));
+            return Some(input);
+        }
+        let mut input = Self::parse(&without_half_pairs(&text))?;
+        input.repaired = true;
+        Some(input)
     }
 
     /// The value at a dotted path (`tool_input.command`), if present.

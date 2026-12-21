@@ -29,9 +29,9 @@ use yhooky::rules::Rules;
 use yhooky::{builtin, findings, findings_within, log, rule_dirs, time_limit, unfinished_note};
 
 fn read_input() -> Option<Input> {
-    let mut raw = String::new();
-    std::io::stdin().read_to_string(&mut raw).ok()?;
-    Input::parse(&raw)
+    let mut raw = Vec::new();
+    std::io::stdin().read_to_end(&mut raw).ok()?;
+    Input::from_bytes(&raw)
 }
 
 fn hook() {
