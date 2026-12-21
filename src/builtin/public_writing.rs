@@ -37,9 +37,15 @@ const PUBLISH_NOTE: &str = "この repo は public(誰でも読める)。PR・Re
      言語は repo の README と既存の commit に合わせ、一般的な public repo として標準的な形式か、よく使われている同種の repo と比較して\
      確認してから公開する(現在の repo の書き方は根拠にしない)。";
 
+/// The repository that may be named between `gh` and `pr` or `release`
+/// (`gh -R o/r pr create`), as a pattern.
+pub(crate) const GH_REPO: &str = r"(?:[[:space:]]+(?:-R|--repo)(?:=|[[:space:]]+)[^[:space:]]+)*";
+
 static PUBLISH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(^|[^[:alnum:]_-])gh[[:space:]]+(pr|release)[[:space:]]+create([[:space:]]|$)")
-        .unwrap()
+    Regex::new(&format!(
+        r"(^|[^[:alnum:]_-])gh{GH_REPO}[[:space:]]+(pr|release)[[:space:]]+create([[:space:]]|$)"
+    ))
+    .unwrap()
 });
 static REPO_FLAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(^|[[:space:]])(-R|--repo)(=|[[:space:]]+)["']?[^[:space:]"']+"#).unwrap()
@@ -76,7 +82,7 @@ fn public_repo_of(path: &Path) -> Option<String> {
 }
 
 static GH_PR_OR_RELEASE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^gh\s+(pr|release)\s").unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"^gh{GH_REPO}\s+(pr|release)\s")).unwrap());
 
 /// The folder the first `gh pr …` or `gh release …` of the command runs
 /// in (src/repo.rs).

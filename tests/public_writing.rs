@@ -170,6 +170,15 @@ fn public_repositories_get_notes_and_a_review_before_a_push() {
         "public repository named by --repo"
     );
     assert!(
+        noted(&shell(
+            "Bash",
+            "gh -R o/open pr create --title x",
+            &secret,
+            "s5"
+        )),
+        "public repository named before pr"
+    );
+    assert!(
         shell("Bash", "gh pr view 1", &open, "s4").is_empty(),
         "not a create"
     );

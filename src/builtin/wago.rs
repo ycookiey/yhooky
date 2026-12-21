@@ -48,12 +48,12 @@ use regex::Regex;
 use super::avoid_words::Entry;
 #[cfg(test)]
 use super::post_push::runs;
-use super::public_writing::{dialect_of, gh_dir, public_repo_of_command};
+use super::public_writing::{GH_REPO, dialect_of, gh_dir, public_repo_of_command};
 use super::{morph, phrases};
 use crate::docs;
 use crate::input::Input;
 use crate::output::{Finding, Kind};
-use crate::shell::split_heredocs;
+use crate::shell::{Dialect, split_here_strings, split_heredocs};
 use crate::text::windows_path;
 
 const ID: &str = "wago-verb-reminder";
@@ -73,9 +73,9 @@ const TYPING_FIELDS: [&str; 2] = ["tool_input.value", "tool_input.text"];
 
 /// gh commands that publish text: a PR or a release, made or edited.
 static PUBLISH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(^|[^[:alnum:]_-])gh[[:space:]]+(pr|release)[[:space:]]+(create|edit)([[:space:]]|$)",
-    )
+    Regex::new(&format!(
+        r"(^|[^[:alnum:]_-])gh{GH_REPO}[[:space:]]+(pr|release)[[:space:]]+(create|edit)([[:space:]]|$)",
+    ))
     .unwrap()
 });
 /// A title, body or notes given to such a command, inline or as a file.
@@ -268,11 +268,14 @@ fn analyze(text: &str, table: &[Entry]) -> Option<Vec<String>> {
 
 /// What a gh command publishes, each piece on lines of its own: the
 /// heredoc bodies in the command (a body is often given as `--body
-/// "$(cat <<'EOF' ...)"`), the title, body and notes given after `gh`, and
+/// "$(cat <<'EOF' ...)"`), or the here-strings of PowerShell, the title, body and notes given after `gh`, and
 /// the files named there (relative ones from `dir`; `-` is standard input
 /// and not read).
-fn published_text(command: &str, dir: &Path) -> String {
-    let (rest, mut pieces) = split_heredocs(command);
+fn published_text(command: &str, dir: &Path, dialect: Dialect) -> String {
+    let (rest, mut pieces) = match dialect {
+        Dialect::PowerShell => split_here_strings(command),
+        Dialect::Bash => split_heredocs(command),
+    };
     let from = PUBLISH.find(&rest).map_or(0, |m| m.start());
     for caps in TEXT_FLAG.captures_iter(&rest[from..]) {
         let value = &caps[4];
@@ -340,7 +343,7 @@ pub(super) fn outgoing_text(input: &Input) -> Option<Outgoing> {
         }
         let cwd = input.cwd();
         let dir = windows_path(&gh_dir(&command, &cwd, dialect));
-        let text = published_text(&command, Path::new(&dir));
+        let text = published_text(&command, Path::new(&dir), dialect);
         if !JAPANESE.is_match(&text) {
             return None;
         }
@@ -622,10 +625,19 @@ mod tests {
             "gh pr create --title t --body b",
             "cd x && gh release edit v1 --notes-file n.md",
             "gh pr edit 3 -F body.md",
+            "gh -R o/r pr create --title t",
+            "gh --repo=o/r release edit v1",
+            "gh --repo 'o/r' pr edit 3",
         ] {
             assert!(runs(&PUBLISH, command), "{command}");
         }
-        for command in ["gh pr view 3", "gh release list", "echo 'gh pr create'"] {
+        for command in [
+            "gh pr view 3",
+            "gh release list",
+            "echo 'gh pr create'",
+            "gh -R o/r pr view 3",
+            "gh -R pr create",
+        ] {
             assert!(!runs(&PUBLISH, command), "{command}");
         }
         let dir = tempfile::tempdir().unwrap();
@@ -634,22 +646,41 @@ mod tests {
         let text = published_text(
             "grep -F x y && gh pr create --title 題 --body-file body.md && gh release create v1 --notes-file=\"n.md\" -F -",
             dir.path(),
+            Dialect::Bash,
         );
         assert_eq!(text, "題\n本文の文。\nノートの文。");
         let text = published_text(
             "gh pr create -t \"重要なのは速さ\" -b '結論から言うと、動く。'",
             dir.path(),
+            Dialect::Bash,
         );
         assert_eq!(text, "重要なのは速さ\n結論から言うと、動く。");
         let text = published_text(
             "gh pr create --title \"題 \\\"a\\\"\" --body \"$(cat <<'EOF'\n本文に \"引用\" がある。\nEOF\n)\"",
             dir.path(),
+            Dialect::Bash,
         );
         assert!(text.contains("本文に \"引用\" がある。"), "{text}");
         assert!(text.contains("題 \"a\""), "{text}");
+        // The folder that relative files are read from, too.
+        assert_eq!(
+            gh_dir("cd /d/x && gh -R \"o/r\" pr create", "/c/a", Dialect::Bash),
+            gh_dir("cd /d/x && gh pr create", "/c/a", Dialect::Bash),
+        );
+        // A PowerShell here-string.
+        for command in [
+            "gh pr create --title 題 --body @'\n本文の \"文\"。\n二行目。\n'@",
+            "$b = @\"\r\n本文の \"文\"。\n二行目。\n\"@\r\ngh -R o/r pr create -t '題' -b $b",
+        ] {
+            let text = published_text(command, dir.path(), Dialect::PowerShell);
+            assert!(text.contains("本文の \"文\"。\n二行目。"), "{text}");
+            assert!(text.contains("題"), "{text}");
+            assert!(!text.contains("@"), "{text}");
+        }
         let notes = phrases::notes(&published_text(
             "gh pr create --title \"重要なのは速さ\" --body \"結論から言うと、動く。いかがでしたか\"",
             dir.path(),
+            Dialect::Bash,
         ));
         assert!(
             notes

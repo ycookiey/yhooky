@@ -2233,12 +2233,53 @@ pub(crate) fn split_heredocs(command: &str) -> (String, Vec<String>) {
     (kept, parser.bodies.into_iter().map(|b| b.text).collect())
 }
 
+/// The PowerShell command with each here-string (`@'…'@`, `@"…"@`) as an
+/// empty string, and the texts of the here-strings.
+pub(crate) fn split_here_strings(command: &str) -> (String, Vec<String>) {
+    let mut kept = String::with_capacity(command.len());
+    let mut texts = Vec::new();
+    let mut last = 0;
+    for (start, end) in spans(command, Dialect::PowerShell, false) {
+        let here = &command[start..end];
+        if !here.starts_with('@') {
+            continue;
+        }
+        // The text starts on the line after `@'` and ends with the line
+        // before `'@`.
+        let text = here.split_once('\n').map_or("", |(_, text)| text);
+        let text = text.get(..text.len().saturating_sub(2)).unwrap_or(text);
+        texts.push(text.trim_end_matches(['\r', '\n']).to_string());
+        kept.push_str(&command[last..start]);
+        kept.push_str("''");
+        last = end;
+    }
+    kept.push_str(&command[last..]);
+    (kept, texts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn heredocs(command: &str) -> (String, Vec<String>) {
         split_heredocs(command)
+    }
+
+    #[test]
+    fn takes_out_here_strings() {
+        for (command, kept, texts) in [
+            (
+                "a -b @'\nx \"y\"\n z\n'@ -c",
+                "a -b '' -c",
+                vec!["x \"y\"\n z"],
+            ),
+            ("$a = @\"\r\nx\r\n\"@\r\nb", "$a = ''\r\nb", vec!["x"]),
+            ("a @'\n1\n'@ @'\n'@", "a '' ''", vec!["1", ""]),
+            ("a \"@'\n1\n'@\" @b", "a \"@'\n1\n'@\" @b", vec![]),
+        ] {
+            let texts: Vec<String> = texts.into_iter().map(String::from).collect();
+            assert_eq!(split_here_strings(command), (kept.to_string(), texts));
+        }
     }
 
     #[test]
