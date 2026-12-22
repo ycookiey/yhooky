@@ -81,3 +81,21 @@ name = "first-stop"
 rule = "label-guard"
 expect = "block"
 input = { hook_event_name = "Stop", stop_hook_active = false, last_assistant_message = "- α: 並列化\n- β: 先行起動" }
+
+[[case]]
+name = "in-code-fenced-with-tildes"
+rule = "label-guard"
+expect = "quiet"
+input = { hook_event_name = "Stop", last_assistant_message = "~~~\n- α: x\ni. x\n~~~\n1. 手順\n   ~~~sh\n   ```\n   - α: x\n   ~~~" }
+
+[[case]]
+name = "after-code-fenced-with-tildes"
+rule = "label-guard"
+expect = "block"
+input = { hook_event_name = "Stop", last_assistant_message = "~~~\nx\n~~~\n- α: 並列化" }
+
+[[case]]
+name = "tildes-in-a-code-block"
+rule = "label-guard"
+expect = "quiet"
+input = { hook_event_name = "Stop", last_assistant_message = "```\n~~~\n- α: x\n```" }

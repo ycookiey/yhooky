@@ -16,6 +16,31 @@ pub fn any_line(re: &Regex, text: &str) -> bool {
     lines(text).any(|line| re.is_match(line))
 }
 
+/// Follows the fenced code blocks of a Markdown text, line by line. A block
+/// is fenced with backticks or with tildes and closed by the same kind only,
+/// so a `~~~` inside a ``` block is code. A fence may be indented, as in a
+/// list item.
+#[derive(Default)]
+pub struct Fences {
+    open: Option<&'static str>,
+}
+
+impl Fences {
+    /// Whether `line`, the next one of the text, is a fence or lies in a
+    /// code block.
+    pub fn holds(&mut self, line: &str) -> bool {
+        let line = line.trim_ascii_start();
+        let fence = ["```", "~~~"].into_iter().find(|f| line.starts_with(f));
+        match (self.open, fence) {
+            (None, None) => return false,
+            (None, Some(_)) => self.open = fence,
+            (Some(open), Some(fence)) if open == fence => self.open = None,
+            _ => {}
+        }
+        true
+    }
+}
+
 /// Every match on every line, in order, as `grep -o` would print them.
 pub fn matches<'a>(re: &Regex, text: &'a str) -> Vec<&'a str> {
     lines(text)

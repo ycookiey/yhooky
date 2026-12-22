@@ -30,6 +30,7 @@ use serde_json::Value;
 
 use crate::input::Input;
 use crate::output::{Finding, Kind};
+use crate::text::Fences;
 
 const ID: &str = "language-guard";
 /// The final text of a turn comes after its last tool call, near the end.
@@ -45,7 +46,6 @@ fn env_number(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[[:space:]]*```").unwrap());
 static QUOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[[:space:]]*>").unwrap());
 static LEFT_OUT: LazyLock<[Regex; 4]> = LazyLock::new(|| {
     [
@@ -64,16 +64,12 @@ fn is_japanese(c: char) -> bool {
 pub fn english_head(text: &str, min_latin: u64, ratio: u64) -> Option<String> {
     let mut prose = String::new();
     let mut head = String::new();
-    let mut in_fence = false;
+    let mut fences = Fences::default();
     for line in text.split('\n') {
         if head.is_empty() && line.chars().any(|c| !c.is_whitespace()) {
             head = line.chars().take(80).collect();
         }
-        if FENCE.is_match(line) {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence || QUOTE.is_match(line) {
+        if fences.holds(line) || QUOTE.is_match(line) {
             continue;
         }
         let mut line = line.to_string();
@@ -301,6 +297,27 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    /// A code block may be fenced with tildes; a fence is closed only by one
+    /// of its own kind.
+    #[test]
+    fn leaves_out_code_fenced_with_tildes() {
+        let en = "lots of english code here and more and more and still more after that";
+        for code in [
+            format!("~~~\n{en}\n~~~\n短い"),
+            format!("~~~sh\n{en}\n```\n{en}\n~~~\n短い"),
+            format!("```\n{en}\n~~~\n{en}\n```\n短い"),
+        ] {
+            assert!(english_head(&code, 25, 20).is_none(), "{code}");
+        }
+        for prose in [
+            format!("~~~\nx\n~~~\n{en}"),
+            format!("```\nx\n~~~\ny\n```\n{en}"),
+            format!("~~ {en}"),
+        ] {
+            assert!(english_head(&prose, 25, 20).is_some(), "{prose}");
+        }
     }
 
     /// English sentences around Japanese terms and a Japanese table: the
