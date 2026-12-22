@@ -2,6 +2,8 @@
 //! Edit changes are: `git add` of them goes through, while a file with
 //! changes that may be another session's does not.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -58,7 +60,7 @@ impl Session {
     fn new(repo: &Path, name: &str) -> Self {
         Self {
             repo: repo.to_path_buf(),
-            name: format!("{name}-{}", std::process::id()),
+            name: format!("{name}-{}", common::run_id()),
         }
     }
 

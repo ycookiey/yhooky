@@ -2,6 +2,8 @@
 //! One test, so the cases' environment variables are set one file at a
 //! time.
 
+mod common;
+
 use std::path::Path;
 
 #[test]
@@ -89,7 +91,7 @@ fn stage_own_edit_stops_the_first_edit_of_a_changed_file() {
         let raw = serde_json::json!({
             "hook_event_name": "PreToolUse",
             "tool_name": "Edit",
-            "session_id": format!("{session}-{}", std::process::id()),
+            "session_id": format!("{session}-{}", common::run_id()),
             "tool_input": { "file_path": path.to_string_lossy() },
         });
         let input = yhooky::input::Input::parse(&raw.to_string()).unwrap();
@@ -502,7 +504,7 @@ fn git_add_own_check_stops_adding_a_file_with_changes_not_known_as_own() {
         let raw = serde_json::json!({
             "hook_event_name": "PreToolUse",
             "tool_name": "Bash",
-            "session_id": format!("{session}-{}", std::process::id()),
+            "session_id": format!("{session}-{}", common::run_id()),
             "cwd": cwd,
             "tool_input": { "command": command },
         });
@@ -513,7 +515,7 @@ fn git_add_own_check_stops_adding_a_file_with_changes_not_known_as_own() {
     // that edit left it (stage-own-edit-reminder's mark, with its hash).
     let own = std::env::temp_dir()
         .join("claude-stage-own-edit-reminder")
-        .join(format!("add1-{}", std::process::id()))
+        .join(format!("add1-{}", common::run_id()))
         .join(yhooky::builtin::stage_own_edit::mark_key(
             &top_of(repo),
             "mine.md",
@@ -624,7 +626,7 @@ fn git_add_own_check_trusts_a_mark_only_while_the_file_is_as_last_edited() {
     git(&[&["add"][..], &files[..]].concat());
     git(&["commit", "-q", "-m", "x"]);
     let repo_dir = repo.to_string_lossy().replace('\\', "/");
-    let session = |name: &str| format!("{name}-{}", std::process::id());
+    let session = |name: &str| format!("{name}-{}", common::run_id());
     let hash = |text: &str| sha1_smol::Sha1::from(text).digest().to_string();
     let mark = |name: &str, file: &str| {
         std::env::temp_dir()

@@ -1,6 +1,8 @@
 //! The pointer a message gives to the docs folder named by YHOOKY_DOCS_DIR.
 //! One test, as it sets the environment variable the checks read.
 
+mod common;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use yhooky::input::Input;
@@ -11,7 +13,7 @@ fn heredoc_note() -> String {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     let raw = serde_json::json!({
         "hook_event_name": "PreToolUse",
-        "session_id": format!("docs-{}-{}", std::process::id(), CALLS.fetch_add(1, Ordering::Relaxed)),
+        "session_id": format!("docs-{}-{}", common::run_id(), CALLS.fetch_add(1, Ordering::Relaxed)),
         "tool_name": "Bash",
         "tool_input": { "command": "timeout 5 python - <<'EOF'\nEOF" },
     });

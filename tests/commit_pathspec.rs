@@ -1,6 +1,8 @@
 //! `git commit -- <path>` is let through only for files that are surely
 //! this session's own (or as in HEAD, or new).
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -84,7 +86,7 @@ fn a_file_named_with_brackets_is_a_file() {
     let s = Setup {
         cwd: repo.to_string_lossy().replace('\\', "/"),
         repo: repo.clone(),
-        session: format!("brackets-{}", std::process::id()),
+        session: format!("brackets-{}", common::run_id()),
     };
     let add = |command: &str| yhooky::builtin::git_add_own::run(&s.input("Bash", command));
     // As in HEAD.
@@ -137,7 +139,7 @@ fn lets_through_only_files_that_are_surely_the_sessions_own() {
     let s = Setup {
         cwd: repo.to_string_lossy().replace('\\', "/"),
         repo: repo.clone(),
-        session: format!("commit-{}", std::process::id()),
+        session: format!("commit-{}", common::run_id()),
     };
     s.mark_as_edited("own.md", "two\n");
     s.mark_as_edited("begun.md", "two\n");
@@ -195,7 +197,7 @@ fn lets_through_only_files_that_are_surely_the_sessions_own() {
     }
     // Another session is stopped for the same command.
     let other = Setup {
-        session: format!("commit-other-{}", std::process::id()),
+        session: format!("commit-other-{}", common::run_id()),
         cwd: s.cwd.clone(),
         repo: repo.clone(),
     };
@@ -207,7 +209,7 @@ fn lets_through_only_files_that_are_surely_the_sessions_own() {
     assert!(other.commit("git commit -m x -- own.md").is_empty());
     std::fs::write(repo.join("own.md"), "two\nmore\n").unwrap();
     let changed = Setup {
-        session: format!("commit-changed-{}", std::process::id()),
+        session: format!("commit-changed-{}", common::run_id()),
         cwd: s.cwd.clone(),
         repo: repo.clone(),
     };
