@@ -47,6 +47,33 @@ rule = "askuser-label-guard"
 expect = "deny"
 input = { tool_name = "AskUserQuestion", tool_input = { questions = [{ question = "q", options = [{ label = "a 並列化" }, { label = "b 先行起動" }] }] } }
 
+[[case]]
+name = "two-digit-ids"
+rule = "askuser-label-guard"
+expect = "quiet"
+input = { tool_name = "AskUserQuestion", tool_input = { questions = [{ question = "q", options = [{ label = "A9 並列化" }, { label = "A10 先行起動" }] }] } }
+
+[[case]]
+name = "three-digits-are-no-id"
+rule = "askuser-label-guard"
+expect = "deny"
+contains = "「A100 並列化」"
+input = { tool_name = "AskUserQuestion", tool_input = { questions = [{ question = "q", options = [{ label = "A100 並列化" }, { label = "B 先行起動" }] }] } }
+
+# Only the first line of a label needs an ID.
+[[case]]
+name = "label-with-a-second-line"
+rule = "askuser-label-guard"
+expect = "quiet"
+input = { tool_name = "AskUserQuestion", tool_input = { questions = [{ question = "q", options = [{ label = "A. 並列化\n待ち時間が減る" }, { label = "\nB. 先行起動\r\n\r\n軽い" }] }] } }
+
+[[case]]
+name = "id-only-on-the-second-line"
+rule = "askuser-label-guard"
+expect = "deny"
+contains = "「並列化」"
+input = { tool_name = "AskUserQuestion", tool_input = { questions = [{ question = "q", options = [{ label = "並列化\nA. 速い" }, { label = "B 先行起動" }] }] } }
+
 # A description is not shown in a question that has previews.
 [[case]]
 name = "description-beside-preview"

@@ -8,9 +8,10 @@
 //! between). So a long explanation goes into a ysidepaney note, and the
 //! question names it.
 //!
-//! Refused: an option whose label does not start with an ID (A, B, C, ...),
-//! which the explanation refers to, and a description in a question that
-//! has previews, as nobody would read it.
+//! Refused: an option whose label does not start with an ID (A, B, C, ...,
+//! maybe with one or two digits, as A10), which the explanation refers to,
+//! and a description in a question that has previews, as nobody would read
+//! it. The lines of a label after its first may say anything.
 
 use std::sync::LazyLock;
 
@@ -24,7 +25,7 @@ use crate::text::lines;
 const ID: &str = "askuser-label-guard";
 
 static LABEL_ID: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Z][0-9]?([^A-Za-z0-9]|$)").unwrap());
+    LazyLock::new(|| Regex::new(r"^[A-Z][0-9]{0,2}([^A-Za-z0-9]|$)").unwrap());
 
 fn text_of(value: Option<&Value>) -> String {
     match value {
@@ -53,12 +54,10 @@ pub fn run(input: &Input) -> Vec<Finding> {
             .any(|o| !text_of(o.get("preview")).trim().is_empty());
         for option in &options {
             let label = text_of(option.get("label"));
-            // jq -r prints a label with line breaks as several lines, and
-            // each line is checked on its own.
-            for line in lines(&label) {
-                if !line.is_empty() && !LABEL_ID.is_match(line) {
-                    missing.push(line.to_string());
-                }
+            if let Some(line) = lines(&label).find(|line| !line.is_empty())
+                && !LABEL_ID.is_match(line)
+            {
+                missing.push(line.to_string());
             }
             if has_preview && !text_of(option.get("description")).trim().is_empty() {
                 hidden.push(label);
