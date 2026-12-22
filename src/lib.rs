@@ -22,6 +22,7 @@ pub mod handles;
 pub mod input;
 pub mod once;
 pub mod output;
+pub mod pattern;
 pub mod public_repo;
 pub mod repo;
 pub mod rules;

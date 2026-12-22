@@ -41,7 +41,7 @@ fn hook() {
         log("input is not JSON");
         return;
     };
-    let rules = Rules::load(&rule_dirs());
+    let rules = Rules::load_for_hook(&rule_dirs());
     for problem in &rules.problems {
         log(problem);
     }

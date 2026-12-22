@@ -1,6 +1,7 @@
 //! What a mistake in a rule file costs, and what `yhooky check` says of it.
 
-use std::process::{Command, Output};
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
 
 use yhooky::rules::Rules;
 
@@ -135,4 +136,65 @@ fn a_rule_check_reports_is_still_loaded() {
     let rules = load(&rule("PreToolUse", "block"));
     assert_eq!(ids(&rules), ["r"]);
     assert!(rules.problems.is_empty());
+}
+
+/// A hook does not look at every pattern first, yet a rule with one that is
+/// no regular expression finds nothing, wherever the pattern stands, and
+/// says so in the log; the rules after it run, also those of its group.
+#[test]
+fn a_hook_leaves_out_a_rule_with_a_pattern_that_is_none() {
+    let rule = |id: &str, more: &str| {
+        format!(
+            "[[rule]]\nid = \"{id}\"\nevent = \"PreToolUse\"\nfields = [\"tool_input.command\"]\naction = \"context\"\nmessage = \"note-{id}.\"\n{more}\n"
+        )
+    };
+    let bad = [
+        ("all", "all = [\"danger\", \"(\"]"),
+        ("none", "all = [\"danger\"]\nnone = [\"(\"]\ngroup = \"g\""),
+        ("late", "all = [\"danger\"]\nnone = [\"danger\", \"(\"]"),
+        ("tools", "all = [\"danger\"]\ntools = \"(\""),
+        (
+            "also",
+            "all = [\"danger\"]\nalso = [{ fields = [\"cwd\"], none = [\"(\"] }]",
+        ),
+        ("remote", "all = [\"danger\"]\nrepo_remote = \"(\""),
+    ];
+    let mut text: String = bad.iter().map(|(id, more)| rule(id, more)).collect();
+    text += &rule("good", "all = [\"danger\"]\ngroup = \"g\"");
+    text += &rule("quiet", "all = [\"nothing\", \"(\"]");
+
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".claude").join("hooks").join("rules");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("r.toml"), &text).unwrap();
+    let mut hook = Command::new(env!("CARGO_BIN_EXE_yhooky"))
+        .arg("hook")
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env_remove("CLAUDE_PROJECT_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    hook.stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"danger"}}"#)
+        .unwrap();
+    let out = String::from_utf8(hook.wait_with_output().unwrap().stdout).unwrap();
+    assert!(out.contains("note-good."), "{out}");
+    let log = std::fs::read_to_string(home.path().join(".claude/logs/yhooky.log")).unwrap();
+    for (id, _) in bad {
+        assert!(!out.contains(&format!("note-{id}.")), "{id}: {out}");
+    }
+    for id in ["all", "none", "tools", "also", "remote"] {
+        assert!(log.contains(&format!(" rule {id}: ")), "{id}: {log}");
+    }
+
+    // `yhooky check` looks at every pattern, needed or not.
+    let (ok, out) = check(&text);
+    assert!(!ok);
+    for id in ["all", "none", "late", "tools", "also", "remote", "quiet"] {
+        assert!(out.contains(&format!("r.toml: {id}: ")), "{id}: {out}");
+    }
 }

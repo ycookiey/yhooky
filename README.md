@@ -8,7 +8,7 @@ yhooky reads the input JSON once, checks every rule that applies to the event in
 
 - Simple rules ("if this input field matches this regular expression, add a note / stop") are written in TOML files. Adding or changing one needs no rebuild.
 - Checks a pattern cannot express (parsing quotes, looking at files, reading the transcript) are built in.
-- It never gets in the way when it fails. A damaged character in the input (half of a surrogate pair, a byte that is not UTF-8) is read as U+FFFD, so that it does not turn the rules off. On unreadable input or a panic, it prints nothing, exits with status 0, and writes the reason to `~/.claude/logs/yhooky.log`. A rule that cannot be read (an unknown field, a missing one) and a rule file that is not TOML are left out on their own, with the reason in the same log; the other rules still run. `yhooky check` lists what is left out.
+- It never gets in the way when it fails. A damaged character in the input (half of a surrogate pair, a byte that is not UTF-8) is read as U+FFFD, so that it does not turn the rules off. On unreadable input or a panic, it prints nothing, exits with status 0, and writes the reason to `~/.claude/logs/yhooky.log`. A rule that cannot be read (an unknown field, a missing one) and a rule file that is not TOML are left out on their own, with the reason in the same log; the other rules still run. A pattern that is not a regular expression is found when the rule is tried, not before, since a hook makes only the patterns it needs: the rule finds nothing and the log has the reason. `yhooky check` looks at every pattern and lists what is left out.
 
 ## Install
 

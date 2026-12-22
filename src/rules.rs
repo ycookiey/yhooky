@@ -7,15 +7,15 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use regex::Regex;
 use serde::Deserialize;
 
 use crate::input::Input;
 use crate::once;
 use crate::output::{Edit, Finding, Kind, apply_edits};
+use crate::pattern::pattern;
 use crate::repo;
 use crate::shell::{self, Dialect};
-use crate::text::{any_line, comparable_path};
+use crate::text::comparable_path;
 
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +84,18 @@ pub struct RuleDef {
     pub group: Option<String>,
 }
 
+impl RuleDef {
+    /// Every pattern of the rule.
+    pub fn patterns(&self) -> impl Iterator<Item = &String> {
+        self.tools
+            .iter()
+            .chain(&self.all)
+            .chain(&self.none)
+            .chain(self.repo_remote.iter())
+            .chain(self.also.iter().flat_map(|a| a.all.iter().chain(&a.none)))
+    }
+}
+
 /// What a rewrite-command rule changes: the command word `from` becomes
 /// `to`, nothing else in the command.
 #[derive(Deserialize, Clone)]
@@ -128,6 +140,18 @@ impl Rules {
     /// rules. An empty path is a problem, though reading it fails the same
     /// way, and so is any other failure.
     pub fn load(dirs: &[PathBuf]) -> Self {
+        Self::read(dirs, check)
+    }
+
+    /// As [`Rules::load`], but whether each pattern is a regular expression
+    /// is not looked at: that takes most of a hook's time, and most rules
+    /// are not about the call at hand. [`Rules::run`] leaves out a rule with
+    /// a pattern that is none when it comes to it.
+    pub fn load_for_hook(dirs: &[PathBuf]) -> Self {
+        Self::read(dirs, check_form)
+    }
+
+    fn read(dirs: &[PathBuf], check: Check) -> Self {
         let mut rules = Rules::default();
         for dir in dirs {
             if dir.as_os_str().is_empty() {
@@ -148,13 +172,13 @@ impl Rules {
                 .collect();
             files.sort();
             for file in files {
-                rules.add_file(&file);
+                rules.add_file(&file, check);
             }
         }
         rules
     }
 
-    fn add_file(&mut self, file: &Path) {
+    fn add_file(&mut self, file: &Path, check: Check) {
         let mut problems = Vec::new();
         let parsed = fs::read_to_string(file)
             .map_err(|e| e.to_string())
@@ -211,7 +235,9 @@ impl Rules {
         doubts
     }
 
-    /// What the rules for `input`'s event find, in order.
+    /// What the rules for `input`'s event find, in order. A rule found to
+    /// have a pattern that is no regular expression is left out, with a line
+    /// in the log.
     pub fn run(&self, input: &Input) -> Vec<Finding> {
         let event = input.event();
         let mut found = Vec::new();
@@ -225,11 +251,15 @@ impl Rules {
             {
                 continue;
             }
-            if let Some(finding) = evaluate(rule, input, &repo) {
-                if let Some(group) = &rule.group {
-                    groups_done.push(group);
+            match evaluate(rule, input, &repo) {
+                Ok(Some(finding)) => {
+                    if let Some(group) = &rule.group {
+                        groups_done.push(group);
+                    }
+                    found.push(finding);
                 }
-                found.push(finding);
+                Ok(None) => {}
+                Err(why) => crate::log(&format!("rule {}: {why}", rule.id)),
             }
         }
         found
@@ -337,18 +367,22 @@ fn read_in_parts(text: &str, problems: &mut Vec<String>) -> Result<RuleFile, tom
     Ok(read)
 }
 
-/// A rule's patterns compile and its action is known.
+type Check = fn(&RuleDef) -> Result<(), String>;
+
+/// Each pattern of a rule is a regular expression.
+fn check_patterns(rule: &RuleDef) -> Result<(), String> {
+    rule.patterns()
+        .try_for_each(|p| pattern(p).regex().map(|_| ()))
+}
+
+/// A rule's patterns are regular expressions, and the rest of it can be used.
 fn check(rule: &RuleDef) -> Result<(), String> {
-    for pattern in rule
-        .tools
-        .iter()
-        .chain(&rule.all)
-        .chain(&rule.none)
-        .chain(rule.repo_remote.iter())
-        .chain(rule.also.iter().flat_map(|a| a.all.iter().chain(&a.none)))
-    {
-        Regex::new(pattern).map_err(|e| e.to_string())?;
-    }
+    check_patterns(rule)?;
+    check_form(rule)
+}
+
+/// A rule's action is known and its keys go together.
+fn check_form(rule: &RuleDef) -> Result<(), String> {
     kind(&rule.action).ok_or_else(|| format!("unknown action {}", rule.action))?;
     for t in rule
         .transform
@@ -454,10 +488,6 @@ impl Repo {
     }
 }
 
-fn is_match(pattern: &str, text: &str) -> bool {
-    Regex::new(pattern).is_ok_and(|re| any_line(&re, text))
-}
-
 /// The first of `fields` that is not empty, after the changes in `transform`.
 fn read(input: &Input, fields: &[String], transform: &[String]) -> String {
     let mut text = input.first_text(fields);
@@ -472,41 +502,58 @@ fn read(input: &Input, fields: &[String], transform: &[String]) -> String {
 
 /// Whether each pattern of `all` matches some line of `text` and none of
 /// `none` matches any.
-fn holds(all: &[String], none: &[String], text: &str) -> bool {
-    all.iter().all(|p| is_match(p, text)) && !none.iter().any(|p| is_match(p, text))
+fn holds(all: &[String], none: &[String], text: &str) -> Result<bool, String> {
+    for p in all {
+        if !pattern(p).on_any_line(text)? {
+            return Ok(false);
+        }
+    }
+    for p in none {
+        if pattern(p).on_any_line(text)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
-fn evaluate(rule: &RuleDef, input: &Input, repo: &Repo) -> Option<Finding> {
+/// What the rule finds for `input`; an error when the rule cannot be used,
+/// as one of its patterns is no regular expression.
+fn evaluate(rule: &RuleDef, input: &Input, repo: &Repo) -> Result<Option<Finding>, String> {
     if let Some(tools) = &rule.tools
-        && !Regex::new(tools).is_ok_and(|re| re.is_match(&input.tool()))
+        && !pattern(tools).is_match(&input.tool())?
     {
-        return None;
+        return Ok(None);
     }
     for (field, want) in &rule.equals {
         // `text` gives a `false` as "", which `equals = ""` goes by.
         let is_false = want == "false" && input.get(field) == Some(&serde_json::Value::Bool(false));
         if input.text(field) != *want && !is_false {
-            return None;
+            return Ok(None);
         }
     }
     let text = read(input, &rule.fields, &rule.transform);
     let plan = rule
         .rewrite
         .as_ref()
-        .map(|rewrite| plan_rewrite(rule, rewrite, input, &text));
+        .map(|rewrite| plan_rewrite(rule, rewrite, input, &text))
+        .transpose()?;
     let found = match &plan {
         Some(plan) => *plan != Plan::Miss,
-        None => holds(&rule.all, &rule.none, &text),
+        None => holds(&rule.all, &rule.none, &text)?,
     };
     if !found {
-        return None;
+        return Ok(None);
     }
     for also in &rule.also {
         let other = read(input, &also.fields, &also.transform);
-        if !holds(&also.all, &also.none, &other) {
-            return None;
+        if !holds(&also.all, &also.none, &other)? {
+            return Ok(None);
         }
     }
+    // The patterns were matched only as far as it took to decide. One that
+    // was passed over and is no regular expression leaves the rule out too,
+    // before anything is said or remembered.
+    check_patterns(rule)?;
     let from_env = rule
         .repo_dir_in_env
         .as_ref()
@@ -518,14 +565,14 @@ fn evaluate(rule: &RuleDef, input: &Input, repo: &Repo) -> Option<Finding> {
     if !dirs.is_empty() {
         let here = comparable_path(repo.dir(input));
         if !dirs.iter().any(|d| comparable_path(d) == here) {
-            return None;
+            return Ok(None);
         }
     }
     let mut repo_name = String::new();
-    if let Some(pattern) = &rule.repo_remote {
+    if let Some(remote) = &rule.repo_remote {
         let origin = repo.origin(input);
-        if !Regex::new(pattern).is_ok_and(|re| re.is_match(origin)) {
-            return None;
+        if !pattern(remote).is_match(origin)? {
+            return Ok(None);
         }
         let last = origin.rsplit('/').next().unwrap_or(origin);
         repo_name = last.strip_suffix(".git").unwrap_or(last).to_string();
@@ -544,23 +591,23 @@ fn evaluate(rule: &RuleDef, input: &Input, repo: &Repo) -> Option<Finding> {
             rewrite.note.as_deref().unwrap_or(""),
             rule.id
         );
-        return Some(Finding::rewrite(&rule.id, note, edits));
+        return Ok(Some(Finding::rewrite(&rule.id, note, edits)));
     }
     if rule.action == "context-once" {
         // A reminder repeated on every matching call takes room in Claude's
         // context window each time; reading it once per session and text (or
         // once per session, see `once_per`) is enough.
-        return first_meeting(rule, input, &text)
-            .then(|| Finding::new(&rule.id, Kind::Context, message));
+        return Ok(first_meeting(rule, input, &text)
+            .then(|| Finding::new(&rule.id, Kind::Context, message)));
     }
     // A note reaches Claude only with the tool's result, so a rule about
     // something that cannot be taken back (a message sent) stops the first
     // call instead, and lets the same call through when sent again.
     if rule.action == "deny-once" || rule.action == REWRITE {
         let first = first_meeting(rule, input, &text);
-        return Some(once::denied_once(&rule.id, first, &message));
+        return Ok(Some(once::denied_once(&rule.id, first, &message)));
     }
-    Some(Finding::new(&rule.id, kind(&rule.action)?, message))
+    Ok(kind(&rule.action).map(|kind| Finding::new(&rule.id, kind, message)))
 }
 
 /// What a rewrite-command rule finds in a command.
@@ -580,13 +627,18 @@ enum Plan {
 /// command found that is not the rule's own word at a place the shell
 /// reads it (`xargs sed -i`, `wsl sed -i`, a quote, a shell started inside),
 /// and a match left in the whole command once the changes are made.
-fn plan_rewrite(rule: &RuleDef, rewrite: &RewriteDef, input: &Input, text: &str) -> Plan {
+fn plan_rewrite(
+    rule: &RuleDef,
+    rewrite: &RewriteDef,
+    input: &Input,
+    text: &str,
+) -> Result<Plan, String> {
     let by_text = || {
-        if holds(&rule.all, &rule.none, text) {
+        Ok(if holds(&rule.all, &rule.none, text)? {
             Plan::Unchanged
         } else {
             Plan::Miss
-        }
+        })
     };
     // PowerShell is read by other rules than the shell's, and its commands
     // are not renamed here.
@@ -596,7 +648,7 @@ fn plan_rewrite(rule: &RuleDef, rewrite: &RewriteDef, input: &Input, text: &str)
     let runs = shell::runs_of(text, Dialect::Bash);
     let mut edits = Vec::new();
     for run in &runs {
-        if !holds(&rule.all, &rule.none, &run.text) {
+        if !holds(&rule.all, &rule.none, &run.text)? {
             continue;
         }
         match run.at() {
@@ -607,15 +659,15 @@ fn plan_rewrite(rule: &RuleDef, rewrite: &RewriteDef, input: &Input, text: &str)
                     expect: rewrite.from.clone(),
                     with: rewrite.to.clone(),
                 }),
-            _ => return Plan::Unchanged,
+            _ => return Ok(Plan::Unchanged),
         }
     }
     if edits.is_empty() {
         return by_text();
     }
     match apply_edits(text, &edits) {
-        Some(changed) if !holds(&rule.all, &rule.none, &changed) => Plan::Edits(edits),
-        _ => Plan::Unchanged,
+        Some(changed) if !holds(&rule.all, &rule.none, &changed)? => Ok(Plan::Edits(edits)),
+        _ => Ok(Plan::Unchanged),
     }
 }
 
@@ -699,7 +751,9 @@ mod tests {
         let holds = |want: &str, json: &str| {
             let mut r = rule("context", None);
             r.equals = BTreeMap::from([("on".to_string(), want.to_string())]);
-            evaluate(&r, &Input::parse(json).unwrap(), &Repo::default()).is_some()
+            evaluate(&r, &Input::parse(json).unwrap(), &Repo::default())
+                .unwrap()
+                .is_some()
         };
         assert!(holds("false", r#"{"on":false}"#));
         assert!(holds("false", r#"{"on":"false"}"#));
@@ -757,7 +811,7 @@ mod tests {
         )];
         let found = |json: &str| {
             let input = Input::parse(json).unwrap();
-            evaluate(&r, &input, &Repo::default()).is_some()
+            evaluate(&r, &input, &Repo::default()).unwrap().is_some()
         };
         assert!(found(
             r#"{"tool_input":{"text":"日本語","file_path":"C:\\r\\src\\a.tsx"}}"#
@@ -775,6 +829,6 @@ mod tests {
         assert!(found(r#"{"tool_input":{"text":"日本語"}}"#));
         r.also = vec![also(&["tool_input.file_path"], &["[.]tsx$"], &[], &[])];
         let input = Input::parse(r#"{"tool_input":{"text":"日本語"}}"#).unwrap();
-        assert!(evaluate(&r, &input, &Repo::default()).is_none());
+        assert!(evaluate(&r, &input, &Repo::default()).unwrap().is_none());
     }
 }
