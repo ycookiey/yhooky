@@ -8,7 +8,11 @@
 //!
 //! What is read: `last_assistant_message` only. Uses count outside code
 //! blocks, inline code, quoted lines, URLs and Markdown links; definitions
-//! count there too. An ID is a whole ASCII word of that shape, so `v1`,
+//! count there too. A use inside 「…」 on one line does not count either: it
+//! repeats what someone said (「A1 B1」と答えた, "answered A1 B1"). An ID
+//! used outside the brackets as well still counts.
+//!
+//! An ID is a whole ASCII word of that shape, so `v1`,
 //! `0.15.0`, hashes, `H264` and `P2P` are not IDs, nor is a word that is
 //! part of a path, anchor, file name or version (`#A1`, `A1.md`, `A1-2`).
 //! Words of that shape that are not option IDs (`UTF8`, `MP3`, `F5`, paper
@@ -205,6 +209,21 @@ fn ids<'a>(line: &'a str, skip: &[String]) -> Vec<(&'a str, usize, usize)> {
     found
 }
 
+/// The byte ranges of `line` inside 「…」, nested ones too. A bracket
+/// without its pair on the line opens or closes nothing.
+fn bracketed(line: &str) -> Vec<(usize, usize)> {
+    let mut open = Vec::new();
+    let mut found = Vec::new();
+    for (at, c) in line.char_indices() {
+        match c {
+            '「' => open.push(at),
+            '」' => found.extend(open.pop().map(|from| (from, at))),
+            _ => {}
+        }
+    }
+    found
+}
+
 /// Whether `said`, the words after an ID and a space, name the ID: two
 /// characters or more that are not a use of the ID (A1 を使う, A1 の形)
 /// nor a bare word (推奨).
@@ -378,8 +397,8 @@ pub fn undefined(text: &str, skip: &[String]) -> Vec<String> {
     used
 }
 
-/// The IDs `lines` say, and the IDs they use without saying, in the order
-/// first seen.
+/// The IDs `lines` say, and the IDs they use outside 「…」 without saying,
+/// in the order first seen.
 fn scan(lines: Vec<String>, skip: &[String]) -> (Vec<String>, Vec<String>) {
     let mut defined: Vec<String> = Vec::new();
     let mut used: Vec<String> = Vec::new();
@@ -389,6 +408,7 @@ fn scan(lines: Vec<String>, skip: &[String]) -> (Vec<String>, Vec<String>) {
             line = re.replace_all(&line, "").into_owned();
         }
         let found = ids(&line, skip);
+        let quoted = bracketed(&line);
         let mut i = 0;
         while i < found.len() {
             // IDs joined into a list or a range (A1・A2, A1〜A3) are said
@@ -399,6 +419,12 @@ fn scan(lines: Vec<String>, skip: &[String]) -> (Vec<String>, Vec<String>) {
             }
             let until = found.get(j + 1).map_or(line.len(), |n| n.1);
             let says = defines(&line, found[i].1, found[j].2, until);
+            // The IDs of a list stand on the same side of a bracket.
+            let at = found[i].1;
+            if !says && quoted.iter().any(|&(from, to)| from < at && at < to) {
+                i = j + 1;
+                continue;
+            }
             let mut group: Vec<String> = Vec::new();
             for k in i..=j {
                 group.push(found[k].0.to_string());
@@ -695,10 +721,41 @@ mod tests {
         );
         assert!(missing("例として「A1・B1」と書いた中の記号。").is_empty());
         assert!(missing("答えは「A1」の形で。").is_empty());
-        assert_eq!(missing("「A1・B1」で進める。"), ["A1", "B1"], "options");
         assert!(
             missing("推奨は E1「画像だけ…」。").is_empty(),
             "a name that trails off still names E1"
+        );
+    }
+
+    #[test]
+    fn leaves_out_ids_that_stand_only_in_quotation_brackets() {
+        assert!(missing("質問に「A1 B1」と答えた。").is_empty());
+        assert!(missing("「A1・B1」で進める。").is_empty());
+        assert!(
+            missing("「前の「A1」のまま、B2 で」という返事。").is_empty(),
+            "nested"
+        );
+        assert_eq!(
+            missing("「A1 B1」と答えた。A1 を推奨。"),
+            ["A1"],
+            "used outside too"
+        );
+        assert_eq!(
+            missing("A2 を推奨。\n「A2 で」と答えた。"),
+            ["A2"],
+            "on another line"
+        );
+        assert_eq!(
+            missing("「進める」なら A1、「B1」なら別。"),
+            ["A1"],
+            "between brackets"
+        );
+        assert_eq!(missing("「A1 で進める。"), ["A1"], "never closed");
+        assert_eq!(missing("」A1 で「進める。"), ["A1"], "not a pair");
+        assert_eq!(missing("A2 を推奨"), ["A2"]);
+        assert!(
+            missing("「A1: 並列化」が残る。A1 で進める。").is_empty(),
+            "said inside the brackets, it is said"
         );
     }
 

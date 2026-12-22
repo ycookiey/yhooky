@@ -57,6 +57,26 @@ expect = "quiet"
 input = { hook_event_name = "Stop", last_assistant_message = "UTF8 と MP3、H264、P2P、A4 用紙、v1、0.15.0、978906f を使う。" }
 
 [[case]]
+name = "only-in-quotation-brackets"
+rule = "label-undefined-guard"
+expect = "quiet"
+input = { hook_event_name = "Stop", last_assistant_message = "質問に「A1 B1」と答えたので、両方とも反映した。" }
+
+[[case]]
+name = "in-quotation-brackets-and-outside"
+rule = "label-undefined-guard"
+expect = "block"
+contains = "A1。"
+input = { hook_event_name = "Stop", last_assistant_message = "「A1 B1」と答えた。A1 を推奨。" }
+
+[[case]]
+name = "recommended-without-saying-what-it-is"
+rule = "label-undefined-guard"
+expect = "block"
+contains = "A2"
+input = { hook_event_name = "Stop", last_assistant_message = "A2 を推奨" }
+
+[[case]]
 name = "rewrite"
 rule = "label-undefined-guard"
 expect = "quiet"
