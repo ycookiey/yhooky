@@ -263,7 +263,7 @@ pub(super) fn before(input: &Input) {
         return;
     }
     let mut seen = Vec::new();
-    for (file, state) in files.iter().zip(states_of(&files)) {
+    for (file, state) in files.iter().zip(states_of(input, &files)) {
         let Some(Tracked {
             top,
             rel,

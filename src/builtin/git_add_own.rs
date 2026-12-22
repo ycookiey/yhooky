@@ -25,6 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 
 use super::stage_own_edit::{
     as_last_edited, copy_in, copy_store, git, mark_key, own_mark, path_hash, session, tracked_rel,
@@ -171,7 +172,7 @@ fn listed(top: &Path, args: &[&str], rels: &[&str]) -> Option<HashSet<String>> {
 
 /// A file git tracks: its repository's top, its path from there, and
 /// whether it is as in HEAD.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Tracked {
     pub(crate) top: PathBuf,
     pub(crate) rel: String,
@@ -190,15 +191,74 @@ fn state_alone(top: &Path, full: &Path) -> Option<Tracked> {
     })
 }
 
+/// What git answered about a file.
+struct Answer {
+    state: Option<Tracked>,
+    /// Whether git said so, rather than failed at a part of it.
+    sure: bool,
+}
+
+/// What git said of files while the checks ran on one input: more than one
+/// check asks about the files a command names, and each start of git takes
+/// a good part of the time the hook has.
+#[derive(Default)]
+pub(crate) struct Asked(Mutex<HashMap<PathBuf, Option<Tracked>>>);
+
+impl Asked {
+    /// The states of `files`, in their order, with `ask` asked about those
+    /// not known yet.
+    ///
+    /// The lock is not held while git runs. A check that waits for a git
+    /// that hangs would otherwise make the next check wait for the same
+    /// one, and the hook would run out of time with the answers of neither;
+    /// the next check asks on its own instead. An answer that is not sure
+    /// is not kept, so that a git that failed once is asked again.
+    fn states_of(
+        &self,
+        files: &[PathBuf],
+        ask: impl FnOnce(&[PathBuf]) -> Vec<Answer>,
+    ) -> Vec<Option<Tracked>> {
+        let known = || self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut states: Vec<Option<Option<Tracked>>> = {
+            let known = known();
+            files.iter().map(|file| known.get(file).cloned()).collect()
+        };
+        let missing: Vec<PathBuf> = files
+            .iter()
+            .zip(&states)
+            .filter(|(_, state)| state.is_none())
+            .map(|(file, _)| file.clone())
+            .collect();
+        if !missing.is_empty() {
+            let answers = ask(&missing);
+            let mut known = known();
+            let places = states.iter_mut().filter(|state| state.is_none());
+            for ((place, file), answer) in places.zip(missing).zip(answers) {
+                if answer.sure {
+                    known.insert(file, answer.state.clone());
+                }
+                *place = Some(answer.state);
+            }
+        }
+        states.into_iter().map(Option::flatten).collect()
+    }
+}
+
 /// What git says of each of `files`, in their order: None for a file git
-/// does not track or one outside a repository.
+/// does not track or one outside a repository. Asked once for all the
+/// checks on `input`.
+pub(crate) fn states_of(input: &Input, files: &[PathBuf]) -> Vec<Option<Tracked>> {
+    input.asked.states_of(files, ask_git)
+}
+
+/// Asks git about each of `files`; the answers are in their order.
 ///
 /// Git is asked once for all the files of a repository (which it tracks,
 /// which differ from HEAD), not once for each file: one git process per
 /// file can take the hook past its time limit on a busy machine, where each
 /// start of a process waits its turn. A file the one answer does not cover
 /// is asked about on its own.
-pub(crate) fn states_of(files: &[PathBuf]) -> Vec<Option<Tracked>> {
+fn ask_git(files: &[PathBuf]) -> Vec<Answer> {
     let mut tops = HashMap::new();
     let placed: Vec<Option<(PathBuf, Option<String>)>> = files
         .iter()
@@ -218,8 +278,8 @@ pub(crate) fn states_of(files: &[PathBuf]) -> Vec<Option<Tracked>> {
     // For each repository, the files git tracks and, of those, the ones
     // that differ from HEAD. Without the second answer every file counts
     // as changed, as when `git diff` fails for one file.
-    type Answer = (Option<HashSet<String>>, Option<HashSet<String>>);
-    let answers: HashMap<&Path, Answer> = asked
+    type Paths = (Option<HashSet<String>>, Option<HashSet<String>>);
+    let answers: HashMap<&Path, Paths> = asked
         .into_iter()
         .map(|(top, rels)| {
             let tracked = listed(top, &["ls-files", "-z", "--full-name"], &rels);
@@ -242,18 +302,30 @@ pub(crate) fn states_of(files: &[PathBuf]) -> Vec<Option<Tracked>> {
         .iter()
         .zip(&placed)
         .map(|(full, placed)| {
-            let (top, rel) = placed.as_ref()?;
+            let unsure = |state| Answer { state, sure: false };
+            let Some((top, rel)) = placed else {
+                return unsure(None);
+            };
             let (Some(rel), Some((Some(tracked), changed))) = (rel, answers.get(top.as_path()))
             else {
-                return state_alone(top, full);
+                return unsure(state_alone(top, full));
             };
-            tracked.contains(rel).then(|| Tracked {
-                top: top.clone(),
-                rel: rel.clone(),
-                unchanged: changed
-                    .as_ref()
-                    .is_some_and(|changed| !changed.contains(rel)),
-            })
+            if !tracked.contains(rel) {
+                return Answer {
+                    state: None,
+                    sure: true,
+                };
+            }
+            Answer {
+                state: Some(Tracked {
+                    top: top.clone(),
+                    rel: rel.clone(),
+                    unchanged: changed
+                        .as_ref()
+                        .is_some_and(|changed| !changed.contains(rel)),
+                }),
+                sure: changed.is_some(),
+            }
         })
         .collect()
 }
@@ -294,7 +366,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
     let mut unknown = Vec::new();
     // Where each repository keeps the copies, asked once.
     let mut stores: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
-    for (full, state) in files.iter().zip(states_of(&files)) {
+    for (full, state) in files.iter().zip(states_of(input, &files)) {
         let Some(Tracked {
             top,
             rel,
@@ -438,6 +510,90 @@ mod tests {
         windows_path(&git(&repo, &["rev-parse", "--show-toplevel"]).unwrap())
     }
 
+    /// What git says of `files`, with nothing known before.
+    fn asked_now(files: &[PathBuf]) -> Vec<Option<Tracked>> {
+        Asked::default().states_of(files, ask_git)
+    }
+
+    fn answer(rel: &str, sure: bool) -> Answer {
+        Answer {
+            state: Some(Tracked {
+                top: PathBuf::from("C:/r"),
+                rel: rel.to_string(),
+                unchanged: true,
+            }),
+            sure,
+        }
+    }
+
+    #[test]
+    fn asks_only_about_files_without_a_sure_answer() {
+        let asked = Asked::default();
+        let [a, b, c] = ["a", "b", "c"].map(PathBuf::from);
+        let rels = |states: Vec<Option<Tracked>>| -> Vec<Option<String>> {
+            states.into_iter().map(|s| s.map(|s| s.rel)).collect()
+        };
+        let first = asked.states_of(&[a.clone(), b.clone()], |files| {
+            assert_eq!(files, [a.clone(), b.clone()]);
+            vec![answer("a", true), answer("b", false)]
+        });
+        assert_eq!(rels(first), [Some("a".into()), Some("b".into())]);
+        // One not tracked is an answer too.
+        let second = asked.states_of(&[c.clone(), a.clone(), b.clone()], |files| {
+            assert_eq!(files, [c.clone(), b.clone()]);
+            vec![
+                Answer {
+                    state: None,
+                    sure: true,
+                },
+                answer("b again", true),
+            ]
+        });
+        assert_eq!(
+            rels(second),
+            [None, Some("a".into()), Some("b again".into())]
+        );
+        let third = asked.states_of(&[a, b, c], |_| unreachable!("all are known"));
+        assert_eq!(
+            rels(third),
+            [Some("a".into()), Some("b again".into()), None]
+        );
+    }
+
+    #[test]
+    fn a_git_that_hangs_for_one_check_does_not_hold_up_the_next() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+        const LONG: Duration = Duration::from_secs(20);
+        let asked = Arc::new(Asked::default());
+        let files = [PathBuf::from("a")];
+        let (began, at_git) = mpsc::channel();
+        let (let_go, hanging) = mpsc::channel::<()>();
+        let first = std::thread::spawn({
+            let (asked, files) = (Arc::clone(&asked), files.clone());
+            move || {
+                asked.states_of(&files, |_| {
+                    began.send(()).unwrap();
+                    hanging.recv_timeout(2 * LONG).unwrap();
+                    vec![answer("late", true)]
+                })
+            }
+        });
+        at_git.recv_timeout(LONG).unwrap();
+        // The first check is waiting for git: the second gets its own answer.
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn({
+            let (asked, files) = (Arc::clone(&asked), files.clone());
+            move || sender.send(asked.states_of(&files, |_| vec![answer("own", true)]))
+        });
+        let second = receiver
+            .recv_timeout(LONG)
+            .expect("the second check waited for the first");
+        assert_eq!(second[0].as_ref().unwrap().rel, "own");
+        let_go.send(()).unwrap();
+        assert_eq!(first.join().unwrap()[0].as_ref().unwrap().rel, "late");
+    }
+
     #[test]
     fn asking_once_for_a_repository_gives_the_answers_of_asking_for_each_file() {
         let root = tempfile::tempdir().unwrap();
@@ -514,7 +670,7 @@ mod tests {
             ),
         ];
         let files: Vec<PathBuf> = cases.iter().map(|(full, _)| PathBuf::from(full)).collect();
-        let states = states_of(&files);
+        let states = asked_now(&files);
         for ((full, expected), state) in cases.iter().zip(&states) {
             assert_eq!(state, expected, "{full}");
         }
@@ -536,7 +692,7 @@ mod tests {
         fs::write(repo.join(".gitattributes"), "*.bin diff=same\n").unwrap();
         fs::write(repo.join("doc.bin"), "two\n").unwrap();
         assert!(!unchanged(repo, "doc.bin"));
-        let states = states_of(&[PathBuf::from(format!("{top}/doc.bin"))]);
+        let states = asked_now(&[PathBuf::from(format!("{top}/doc.bin"))]);
         assert_eq!(states[0].as_ref().map(|state| state.unchanged), Some(false));
     }
 
@@ -563,7 +719,7 @@ mod tests {
         run_git(&repo, &["add", "a.md"]);
         let top = windows_path(&git(&repo, &["rev-parse", "--show-toplevel"]).unwrap());
         let file = PathBuf::from(format!("{top}/a.md"));
-        let states = states_of(std::slice::from_ref(&file));
+        let states = asked_now(std::slice::from_ref(&file));
         assert_eq!(
             states,
             [Some(Tracked {

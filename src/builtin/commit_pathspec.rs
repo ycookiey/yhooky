@@ -100,7 +100,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
     if !stop {
         // Where each repository keeps the copies, asked once.
         let mut stores: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
-        for (file, state) in files.iter().zip(states_of(&files)) {
+        for (file, state) in files.iter().zip(states_of(input, &files)) {
             // Not tracked (or no repository): git takes a new file as it is.
             let Some(Tracked {
                 top,

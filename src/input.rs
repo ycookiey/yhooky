@@ -2,6 +2,8 @@
 
 use serde_json::Value;
 
+use crate::builtin::git_add_own::Asked;
+
 /// `json` with each escaped surrogate that has no other half replaced by
 /// U+FFFD. An escaped backslash before a `u` is text and stays.
 fn without_half_pairs(json: &str) -> String {
@@ -37,6 +39,8 @@ pub struct Input {
     /// Whether characters had to be replaced for the input to be read (see
     /// [`Input::from_bytes`]), so that its text is not quite the text sent.
     pub repaired: bool,
+    /// What git said of files while the checks ran on this input.
+    pub(crate) asked: Asked,
 }
 
 impl Input {
@@ -46,6 +50,7 @@ impl Input {
             raw: raw.to_string(),
             json,
             repaired: false,
+            asked: Asked::default(),
         })
     }
 
