@@ -3,12 +3,14 @@
 //! The options a reply asks the user to choose from are list items that start
 //! with an option ID (`- D1 …`, `1. **D2** …`). Within each letter series the
 //! numbers should run from 1 without a gap, and a series should hold more
-//! than one option: a lone `E1`, or an `A2` with no `A1` (a number carried on
-//! from an earlier reply), reads as options missing. Keeps Claude from
-//! stopping once and asks to number each series from 1, or to drop the
-//! number of a lone proposal. Code blocks, quoted lines and inline code are
-//! left out, as in label-guard, and words of the ID shape that name something
-//! else (`UTF8`, `F5`, `RQ2`, and `LABEL_UNDEFINED_GUARD_SKIP`) are not IDs,
+//! than one option: a lone `E1`, or an `A2` and an `A3` with no `A1` (numbers
+//! carried on from an earlier reply), reads as options missing. A single item
+//! with another number than 1 is more often a name (`- R2 …`, `- PR12 …`)
+//! than an option, and passes. Keeps Claude from stopping once and asks to
+//! number each series from 1, or to drop the number of a lone proposal. Code
+//! blocks, quoted lines and inline code are left out, as in label-guard, and
+//! words of the ID shape that name something else (`UTF8`, `F5`, `RQ2`, a
+//! paper size as in `A4 用紙`, and `LABEL_UNDEFINED_GUARD_SKIP`) are not IDs,
 //! as in label-undefined-guard. A rewrite is never blocked again
 //! (`stop_hook_active`).
 
@@ -20,7 +22,7 @@ use regex::Regex;
 use crate::input::Input;
 use crate::output::{Finding, Kind};
 
-use super::label_undefined::{skip_list, skipped};
+use super::label_undefined::{is_paper, skip_list, skipped};
 
 const ID: &str = "label-series-guard";
 
@@ -37,6 +39,34 @@ static ITEM: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
+/// What is wrong with the numbers of the items of one letter series, when
+/// they do not run 1, 2, … with more than one option. A single item that is
+/// not number 1 is taken for a name.
+fn wrong(letters: &str, numbers: &BTreeSet<u32>) -> Option<String> {
+    let listed = numbers
+        .iter()
+        .map(|n| format!("{letters}{n}"))
+        .collect::<Vec<_>>()
+        .join("・");
+    let first = *numbers.first()?;
+    let last = *numbers.last()?;
+    if numbers.len() == 1 {
+        return (first == 1).then(|| format!("{listed} だけで、{letters}2 が無い"));
+    }
+    if first != 1 {
+        return Some(format!("{listed} は {letters}1 から始まっていない"));
+    }
+    if numbers.len() as u32 == last {
+        return None;
+    }
+    let gaps = (1..last)
+        .filter(|n| !numbers.contains(n))
+        .map(|n| format!("{letters}{n}"))
+        .collect::<Vec<_>>()
+        .join("・");
+    Some(format!("{listed} は {gaps} が抜けている"))
+}
+
 /// For each letter series whose list items do not run 1, 2, … with more than
 /// one option, the series and what is wrong with it. Words in `extra` (and
 /// those label-undefined-guard skips) are not IDs.
@@ -46,12 +76,16 @@ fn uneven(text: &str, extra: &[String]) -> Vec<String> {
     // `D2` listed together are options.
     let mut series: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
     let mut held: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    let mut paper: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
     for line in super::label::prose(text) {
         if let Some(c) = ITEM.captures(&line)
             && let Ok(n) = c[2].parse::<u32>()
         {
             let word = format!("{}{}", &c[1], &c[2]);
-            let target = if skipped(&word) || extra.contains(&word) {
+            let after = &line[c.get(2).map_or(0, |m| m.end())..];
+            let target = if is_paper(&word, after) {
+                &mut paper
+            } else if skipped(&word) || extra.contains(&word) {
                 &mut held
             } else {
                 &mut series
@@ -66,25 +100,17 @@ fn uneven(text: &str, extra: &[String]) -> Vec<String> {
     }
     let mut found = Vec::new();
     for (letters, numbers) in &series {
-        let listed = numbers
-            .iter()
-            .map(|n| format!("{letters}{n}"))
-            .collect::<Vec<_>>()
-            .join("・");
-        let first = *numbers.first().unwrap_or(&1);
-        let last = *numbers.last().unwrap_or(&1);
-        if numbers.len() == 1 && first == 1 {
-            found.push(format!("{listed} だけで、{letters}2 が無い"));
-        } else if first != 1 {
-            found.push(format!("{listed} は {letters}1 から始まっていない"));
-        } else if numbers.len() as u32 != last {
-            let gaps = (1..last)
-                .filter(|n| !numbers.contains(n))
-                .map(|n| format!("{letters}{n}"))
-                .collect::<Vec<_>>()
-                .join("・");
-            found.push(format!("{listed} は {gaps} が抜けている"));
+        let Some(why) = wrong(letters, numbers) else {
+            continue;
+        };
+        // An option may read like a paper size (`A3 サイズを変える`): the
+        // series is right too when such an item fills the gap.
+        if let Some(sizes) = paper.get(letters)
+            && wrong(letters, &(numbers | sizes)).is_none()
+        {
+            continue;
         }
+        found.push(why);
     }
     found
 }
@@ -132,8 +158,8 @@ mod tests {
     #[test]
     fn a_lone_option_or_a_number_carried_on_is_found() {
         assert_eq!(
-            found("- E1 作る\n- A2 作り直す"),
-            ["A2 は A1 から始まっていない", "E1 だけで、E2 が無い"]
+            found("- E1 作る\n- A2 作り直す\n- A3 戻す"),
+            ["A2・A3 は A1 から始まっていない", "E1 だけで、E2 が無い"]
         );
         assert_eq!(
             found("- K1 進める\n- K3 止める"),
@@ -152,6 +178,33 @@ mod tests {
     fn words_that_name_something_else_are_not_ids() {
         assert!(found("- UTF8 の扱い\n- F5 で読み込み直す\n- RQ2 の結果").is_empty());
         assert!(uneven("- EC2 で動かす", &["EC2".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn a_lone_item_not_numbered_1_is_a_name() {
+        assert!(found("- R2 に保存する").is_empty());
+        assert!(found("- PR12 を直した\n- T4 の GPU を使う").is_empty());
+        assert!(found("- R2 に保存する\n- R2 の料金").is_empty());
+        assert_eq!(found("- PR12 を直した\n- PR13 を直した").len(), 1);
+    }
+
+    #[test]
+    fn a_paper_size_is_not_an_id() {
+        assert!(found("- A3 用紙に印刷する\n- A4 用紙に印刷する").is_empty());
+        assert!(found("- B4 サイズの紙\n- B5 で 2 ページ").is_empty());
+        assert!(found("- A1 印刷する\n- A2 送る\n- A4 用紙を買う").is_empty());
+        assert_eq!(
+            found("- A3 作る\n- A4 戻す"),
+            ["A3・A4 は A1 から始まっていない"]
+        );
+        assert_eq!(
+            found("- A2 作る\n- A3 戻す\n- A5 用紙を買う"),
+            ["A2・A3 は A1 から始まっていない"]
+        );
+        assert!(
+            found("- A1 送る\n- A2 戻す\n- A3 サイズを変える\n- A4 色を変える").is_empty(),
+            "an option that reads like paper still fills its place"
+        );
     }
 
     #[test]

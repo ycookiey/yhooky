@@ -194,7 +194,7 @@ fn ids<'a>(line: &'a str, skip: &[String]) -> Vec<(&'a str, usize, usize)> {
         if next.is_some_and(|c| ('①'..='⑳').contains(&c)) {
             continue;
         }
-        if PAPER.is_match(word) && PAPER_WORD.is_match(&line[m.end()..]) {
+        if is_paper(word, &line[m.end()..]) {
             continue;
         }
         if COUNTER.is_match(&line[m.end()..]) {
@@ -440,6 +440,12 @@ pub(crate) fn skip_list() -> Vec<String> {
 /// (for label-reply-guard).
 pub(crate) fn skipped(word: &str) -> bool {
     SKIP.contains(&word) || SKIP_NUMBERED.is_match(word)
+}
+
+/// Whether `word`, with `after` right after it, is a paper size (for
+/// label-series-guard too).
+pub(crate) fn is_paper(word: &str, after: &str) -> bool {
+    PAPER.is_match(word) && PAPER_WORD.is_match(after)
 }
 
 pub fn run(input: &Input) -> Vec<Finding> {
