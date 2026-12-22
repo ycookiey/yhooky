@@ -14,9 +14,10 @@
 //!                             which are built in, so a copy of the executable without the
 //!                             source still carries them
 //!
-//! As a hook it never stands in the way: when anything goes wrong (bad
-//! input, a rule file it cannot read, a panic) it prints nothing and exits
-//! 0, and logs why to ~/.claude/logs/yhooky.log.
+//! As a hook it never stands in the way: when the input cannot be read, or
+//! on a panic, it prints nothing and exits 0; a rule or a rule file it
+//! cannot read is left out and the others run. Either way it logs why to
+//! ~/.claude/logs/yhooky.log.
 
 use std::io::Read;
 use std::panic;
