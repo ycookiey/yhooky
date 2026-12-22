@@ -17,9 +17,12 @@ use crate::text::{matches, windows_path};
 
 const ID: &str = "post-push-reminder";
 
+/// `git push`, with git's own options before the subcommand. Only the
+/// options that take their value as the next word are read with one, so the
+/// `stash` of `git --no-pager stash push` is the subcommand.
 pub static GIT_PUSH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(^|[^[:alnum:]_-])git([[:space:]]+-[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?)*[[:space:]]+push([[:space:]]|$)",
+        r"(^|[^[:alnum:]_-])git([[:space:]]+(-C|-c|--git-dir|--work-tree|--namespace|--config-env|--attr-source|--shallow-file)[[:space:]]+[^[:space:]]+|[[:space:]]+-[^[:space:]]+)*[[:space:]]+push([[:space:]]|$)",
     )
     .unwrap()
 });
@@ -112,6 +115,13 @@ mod tests {
             r#"pwsh -Command "git -C x push --tags""#,
             "git commit -m 'msg' && git push",
             "cat <<'EOF' | bash\ngit push\nEOF",
+            "git --no-pager push",
+            "git --no-pager -C /x -c a.b=c push origin",
+            "git -C stash push",
+            "git --git-dir /x/.git --work-tree /x push",
+            "git --git-dir=/x/.git push",
+            "git --namespace n --config-env a.b=C --attr-source HEAD push",
+            "git -p -P --bare --no-optional-locks push",
         ] {
             assert!(runs_git_push(command), "{command}");
         }
@@ -120,6 +130,10 @@ mod tests {
             "echo 'run git push later'",
             r#"gh release create v1 --notes "after git push""#,
             "git status",
+            "git stash push",
+            "git --no-pager stash push",
+            "git -C /x --no-pager stash push -m wip",
+            "git -p subtree push --prefix=a origin b",
         ] {
             assert!(!runs_git_push(command), "{command}");
         }
