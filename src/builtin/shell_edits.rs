@@ -33,7 +33,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::git_add_own::{Tracked, named_file, states_of, words};
-use super::stage_own_edit::{CHANGED, as_last_edited, content_hash, mark_key, own_mark, session};
+use super::stage_own_edit::{
+    CHANGED, Home, as_last_edited, content_hash, mark_key, own_mark, session,
+};
 use crate::input::Input;
 use crate::repo::parts_with_dirs;
 use crate::shell;
@@ -265,7 +267,7 @@ pub(super) fn before(input: &Input) {
     let mut seen = Vec::new();
     for (file, state) in files.iter().zip(states_of(input, &files)) {
         let Some(Tracked {
-            top,
+            home: Home { top, .. },
             rel,
             unchanged,
         }) = state

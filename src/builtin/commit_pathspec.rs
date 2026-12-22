@@ -17,13 +17,10 @@
 //! stopped once per session and command, as a rule with `deny-once` stops
 //! it: the same command sent again goes through.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::git_add_own::{Tracked, named_file, states_of, words};
-use super::stage_own_edit::{
-    as_last_edited, copy_in, copy_store, git, mark_key, own_mark, path_hash,
-};
+use super::stage_own_edit::{Home, as_last_edited, copy_in, git, mark_key, own_mark, path_hash};
 use crate::input::Input;
 use crate::once;
 use crate::output::Finding;
@@ -98,24 +95,17 @@ pub fn run(input: &Input) -> Vec<Finding> {
         return Vec::new();
     }
     if !stop {
-        // Where each repository keeps the copies, asked once.
-        let mut stores: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
         for (file, state) in files.iter().zip(states_of(input, &files)) {
             // Not tracked (or no repository): git takes a new file as it is.
             let Some(Tracked {
-                top,
+                home: Home { top, store },
                 rel,
                 unchanged,
             }) = state
             else {
                 continue;
             };
-            let store = stores
-                .entry(top.clone())
-                .or_insert_with(|| copy_store(&top));
-            let begun = store.as_ref().is_some_and(|store| {
-                copy_in(store, &path_hash(&rel), &input.text("session_id")).is_file()
-            });
+            let begun = copy_in(&store, &path_hash(&rel), &input.text("session_id")).is_file();
             let own = unchanged || as_last_edited(&own_mark(input, &mark_key(&top, &rel)), file);
             if begun || !own {
                 stop = true;

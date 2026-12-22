@@ -28,7 +28,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Mutex, PoisonError};
 
 use super::stage_own_edit::{
-    as_last_edited, copy_in, copy_store, git, mark_key, own_mark, path_hash, session, tracked_rel,
+    Home, as_last_edited, copy_in, home_of, mark_key, own_mark, path_hash, session, tracked_rel,
     unchanged,
 };
 use crate::docs;
@@ -94,20 +94,16 @@ pub(crate) fn named_file(dir: &str, path: &str) -> Option<PathBuf> {
     full.is_file().then_some(full)
 }
 
-/// The top of the repository `dir` is in. Folders that share their nearest
-/// folder with a `.git` entry are in the same repository, so git is asked
-/// once for them (`tops` keeps the answers).
-fn top_of(dir: &Path, tops: &mut HashMap<PathBuf, Option<PathBuf>>) -> Option<PathBuf> {
+/// The repository `dir` is in. Folders that share their nearest folder with
+/// a `.git` entry are in the same repository, so git is asked once for them
+/// (`homes` keeps the answers).
+fn known_home(dir: &Path, homes: &mut HashMap<PathBuf, Option<Home>>) -> Option<Home> {
     let key = dir
         .ancestors()
         .find(|folder| folder.join(".git").exists())
         .unwrap_or(dir)
         .to_path_buf();
-    tops.entry(key)
-        .or_insert_with(|| {
-            git(dir, &["rev-parse", "--show-toplevel"]).map(|top| PathBuf::from(windows_path(&top)))
-        })
-        .clone()
+    homes.entry(key).or_insert_with(|| home_of(dir)).clone()
 }
 
 /// The path of `full` from `top`, when `full` is written as a path under
@@ -170,22 +166,22 @@ fn listed(top: &Path, args: &[&str], rels: &[&str]) -> Option<HashSet<String>> {
     Some(found)
 }
 
-/// A file git tracks: its repository's top, its path from there, and
-/// whether it is as in HEAD.
+/// A file git tracks: its repository, its path from the top, and whether it
+/// is as in HEAD.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Tracked {
-    pub(crate) top: PathBuf,
+    pub(crate) home: Home,
     pub(crate) rel: String,
     pub(crate) unchanged: bool,
 }
 
-/// What git says of `full` in the repository at `top`, asked about this
-/// file alone.
-fn state_alone(top: &Path, full: &Path) -> Option<Tracked> {
+/// What git says of `full` in the repository `home`, asked about this file
+/// alone.
+fn state_alone(home: &Home, full: &Path) -> Option<Tracked> {
     let rel = tracked_rel(full)?;
-    let unchanged = unchanged(top, &rel);
+    let unchanged = unchanged(&home.top, &rel);
     Some(Tracked {
-        top: top.to_path_buf(),
+        home: home.clone(),
         rel,
         unchanged,
     })
@@ -259,20 +255,20 @@ pub(crate) fn states_of(input: &Input, files: &[PathBuf]) -> Vec<Option<Tracked>
 /// start of a process waits its turn. A file the one answer does not cover
 /// is asked about on its own.
 fn ask_git(files: &[PathBuf]) -> Vec<Answer> {
-    let mut tops = HashMap::new();
-    let placed: Vec<Option<(PathBuf, Option<String>)>> = files
+    let mut homes = HashMap::new();
+    let placed: Vec<Option<(Home, Option<String>)>> = files
         .iter()
         .map(|full| {
-            let top = top_of(full.parent()?, &mut tops)?;
-            let rel = rel_under(&top, full);
-            Some((top, rel))
+            let home = known_home(full.parent()?, &mut homes)?;
+            let rel = rel_under(&home.top, full);
+            Some((home, rel))
         })
         .collect();
     // For each repository, the files the text places in it.
     let mut asked: HashMap<&Path, Vec<&str>> = HashMap::new();
-    for (top, rel) in placed.iter().flatten() {
+    for (home, rel) in placed.iter().flatten() {
         if let Some(rel) = rel {
-            asked.entry(top).or_default().push(rel);
+            asked.entry(&home.top).or_default().push(rel);
         }
     }
     // For each repository, the files git tracks and, of those, the ones
@@ -303,12 +299,13 @@ fn ask_git(files: &[PathBuf]) -> Vec<Answer> {
         .zip(&placed)
         .map(|(full, placed)| {
             let unsure = |state| Answer { state, sure: false };
-            let Some((top, rel)) = placed else {
+            let Some((home, rel)) = placed else {
                 return unsure(None);
             };
-            let (Some(rel), Some((Some(tracked), changed))) = (rel, answers.get(top.as_path()))
+            let (Some(rel), Some((Some(tracked), changed))) =
+                (rel, answers.get(home.top.as_path()))
             else {
-                return unsure(state_alone(top, full));
+                return unsure(state_alone(home, full));
             };
             if !tracked.contains(rel) {
                 return Answer {
@@ -318,7 +315,7 @@ fn ask_git(files: &[PathBuf]) -> Vec<Answer> {
             }
             Answer {
                 state: Some(Tracked {
-                    top: top.clone(),
+                    home: home.clone(),
                     rel: rel.clone(),
                     unchanged: changed
                         .as_ref()
@@ -364,11 +361,9 @@ pub fn run(input: &Input) -> Vec<Finding> {
         .collect();
     let mut kept = Vec::new();
     let mut unknown = Vec::new();
-    // Where each repository keeps the copies, asked once.
-    let mut stores: HashMap<PathBuf, Option<PathBuf>> = HashMap::new();
     for (full, state) in files.iter().zip(states_of(input, &files)) {
         let Some(Tracked {
-            top,
+            home: Home { top, store },
             rel,
             unchanged,
         }) = state
@@ -383,13 +378,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
         if as_last_edited(&own_mark(input, &key), full) {
             continue;
         }
-        let store = stores
-            .entry(top.clone())
-            .or_insert_with(|| copy_store(&top));
-        if store
-            .as_ref()
-            .is_some_and(|store| copy_in(store, &hash, &input.text("session_id")).is_file())
-        {
+        if copy_in(&store, &hash, &input.text("session_id")).is_file() {
             kept.push(rel);
         } else if note_stopped(input, &key) == Some(true) {
             unknown.push(rel);
@@ -420,6 +409,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::stage_own_edit::git;
     use super::*;
 
     #[test]
@@ -515,10 +505,17 @@ mod tests {
         Asked::default().states_of(files, ask_git)
     }
 
+    fn home(top: &str) -> Home {
+        Home {
+            top: PathBuf::from(top),
+            store: Path::new(top).join(".git").join("stage-own-edit"),
+        }
+    }
+
     fn answer(rel: &str, sure: bool) -> Answer {
         Answer {
             state: Some(Tracked {
-                top: PathBuf::from("C:/r"),
+                home: home("C:/r"),
                 rel: rel.to_string(),
                 unchanged: true,
             }),
@@ -622,7 +619,7 @@ mod tests {
 
         let tracked = |top: &str, rel: &str, unchanged: bool| {
             Some(Tracked {
-                top: PathBuf::from(top),
+                home: home(top),
                 rel: rel.to_string(),
                 unchanged,
             })
@@ -676,8 +673,7 @@ mod tests {
         }
         // The same as asking git about each file alone.
         for (file, state) in files.iter().zip(&states) {
-            let alone = git(file.parent().unwrap(), &["rev-parse", "--show-toplevel"])
-                .and_then(|top| state_alone(Path::new(&windows_path(&top)), file));
+            let alone = home_of(file.parent().unwrap()).and_then(|home| state_alone(&home, file));
             assert_eq!(state, &alone, "{}", file.display());
         }
     }
@@ -694,6 +690,50 @@ mod tests {
         assert!(!unchanged(repo, "doc.bin"));
         let states = asked_now(&[PathBuf::from(format!("{top}/doc.bin"))]);
         assert_eq!(states[0].as_ref().map(|state| state.unchanged), Some(false));
+    }
+
+    /// From any folder of a repository, also a second checkout of it and
+    /// one reached by a link, as git says when asked at the top.
+    #[test]
+    fn finds_the_top_and_the_copies_from_any_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let top = repo_with(root.path(), "repo", &["sub dir/a.md"]);
+        let repo = Path::new(&top);
+        let other = root.path().join("other");
+        let more = ["worktree", "add", "-q", "-b", "other"];
+        run_git(repo, &[&more[..], &[&other.to_string_lossy()]].concat());
+        fs::create_dir_all(repo.join("sub dir/deep")).unwrap();
+        let mut folders = vec![
+            repo.to_path_buf(),
+            repo.join("sub dir"),
+            repo.join("sub dir/deep"),
+            other.clone(),
+            other.join("sub dir"),
+        ];
+        let link = root.path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(repo.join("sub dir/deep"), &link).unwrap();
+        // A junction, which needs no rights that a symbolic link does.
+        #[cfg(windows)]
+        {
+            let made = Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&link)
+                .arg(windows_path(&format!("{top}/sub dir/deep")).replace('/', "\\"))
+                .stdout(Stdio::null())
+                .status();
+            assert!(made.is_ok_and(|status| status.success()));
+        }
+        folders.push(link);
+        for folder in folders {
+            let found = home_of(&folder).unwrap();
+            let top = git(&folder, &["rev-parse", "--show-toplevel"]).unwrap();
+            let top = PathBuf::from(windows_path(&top));
+            let store = git(&top, &["rev-parse", "--git-path", "stage-own-edit"]).unwrap();
+            let store = top.join(windows_path(&store));
+            assert_eq!(found, Home { top, store }, "{}", folder.display());
+        }
+        assert_eq!(home_of(root.path()), None);
     }
 
     #[test]
@@ -723,11 +763,11 @@ mod tests {
         assert_eq!(
             states,
             [Some(Tracked {
-                top: PathBuf::from(&top),
+                home: home(&top),
                 rel: "a.md".to_string(),
                 unchanged: false,
             })]
         );
-        assert_eq!(states[0], state_alone(Path::new(&top), &file));
+        assert_eq!(states[0], state_alone(&home(&top), &file));
     }
 }

@@ -39,7 +39,7 @@
 //! but the changes in the file before them may be another session's.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::shell_edits;
@@ -169,16 +169,41 @@ pub(crate) fn unchanged(top: &Path, rel: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// The folder where `git stage-own-edit begin` keeps its copies, in the
-/// repository at `top`.
-pub(crate) fn copy_store(top: &Path) -> Option<PathBuf> {
-    let store = git(top, &["rev-parse", "--git-path", "stage-own-edit"])?;
-    let store = PathBuf::from(windows_path(&store));
-    Some(if store.is_absolute() {
+/// A repository: its top, and the folder where `git stage-own-edit begin`
+/// keeps its copies.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Home {
+    pub(crate) top: PathBuf,
+    pub(crate) store: PathBuf,
+}
+
+/// The repository `dir` is in. Both are asked of one git.
+pub(crate) fn home_of(dir: &Path) -> Option<Home> {
+    let said = git(
+        dir,
+        &[
+            "rev-parse",
+            "--show-toplevel",
+            "--git-path",
+            "stage-own-edit",
+        ],
+    )?;
+    let (top, store) = said.split_once('\n')?;
+    let top = PathBuf::from(windows_path(top.trim_end()));
+    let store = PathBuf::from(windows_path(store));
+    let store = if store.is_absolute() {
         store
     } else {
-        top.join(store)
-    })
+        // Printed as seen from `dir` (`../.git/stage-own-edit`). Taken from
+        // the top instead: `..` after a `dir` that is a link would lead to
+        // where the link is, not to the folder it names.
+        let from_top: PathBuf = store
+            .components()
+            .skip_while(|part| *part == Component::ParentDir)
+            .collect();
+        top.join(from_top)
+    };
+    Some(Home { top, store })
 }
 
 /// Where `store` holds the copy of the file `hash` names for the session
@@ -196,12 +221,6 @@ pub(crate) fn copy_in(store: &Path, hash: &str, session_id: &str) -> PathBuf {
     } else {
         store.join(hash)
     }
-}
-
-/// Where `git stage-own-edit begin` keeps its copy of the file `hash`
-/// names, in the repository at `top`, for the session (see `copy_in`).
-pub(crate) fn begin_copy(top: &Path, hash: &str, session_id: &str) -> Option<PathBuf> {
-    Some(copy_in(&copy_store(top)?, hash, session_id))
 }
 
 /// The file an Edit, Write or MultiEdit names, when it exists.
@@ -267,16 +286,12 @@ pub fn run(input: &Input) -> Vec<Finding> {
     let Some(path) = edited_file(input) else {
         return Vec::new();
     };
-    let Some(top) = path
-        .parent()
-        .and_then(|dir| git(dir, &["rev-parse", "--show-toplevel"]))
-    else {
+    let Some(Home { top, store }) = path.parent().and_then(home_of) else {
         return Vec::new();
     };
     let Some(rel) = tracked_rel(&path) else {
         return Vec::new();
     };
-    let top = PathBuf::from(&top);
     let hash = path_hash(&rel);
     let mark = own_mark(input, &mark_key(&top, &rel));
     let remember = |content: &str| {
@@ -302,9 +317,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
         let _ = remember("");
         return Vec::new();
     }
-    let Some(copy) = begin_copy(&top, &hash, &input.text("session_id")) else {
-        return Vec::new();
-    };
+    let copy = copy_in(&store, &hash, &input.text("session_id"));
     let kept = fs::read(&copy).ok();
     if kept.is_some() && kept == fs::read(&path).ok() {
         // Kept by `begin` just now: the edit goes through, but the file
