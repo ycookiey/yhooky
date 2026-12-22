@@ -3,7 +3,8 @@
 //! When the last reply uses Greek letters or Roman numerals as labels,
 //! keeps Claude from stopping and asks for A, B, C, ... instead. Code
 //! blocks, quoted lines and inline code are left out, so markers mentioned
-//! there do not count.
+//! there do not count. A rewrite is never blocked again
+//! (`stop_hook_active`), so the guard cannot loop.
 
 use std::sync::LazyLock;
 
@@ -22,8 +23,11 @@ static GREEK: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(^[[:space:]]*[-*+]?[[:space:]]*[αβγδεζ][[:space:].):、：]|[αβγδεζ][.):]|[αβγδεζ](案|方式|パターン|プラン|型))")
         .unwrap()
 });
+/// A small Roman numeral as a label: at the start of a line, with a space
+/// (a full-width one too) after its `.` or `)`, so words such as "i.e." and
+/// "vi.mock" pass.
 static ROMAN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^[[:space:]]*[-*+]?[[:space:]]*(i{1,3}|iv|v|vi{1,3})[.)]").unwrap()
+    Regex::new(r"^[[:space:]]*[-*+]?[[:space:]]*(i{1,3}|iv|v|vi{1,3})[.)]\s").unwrap()
 });
 static FENCE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[[:space:]]*```").unwrap());
 static QUOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[[:space:]]*>").unwrap());
@@ -48,7 +52,7 @@ pub(super) fn prose(text: &str) -> Vec<String> {
 }
 
 pub fn run(input: &Input) -> Vec<Finding> {
-    if input.event() != "Stop" {
+    if input.event() != "Stop" || input.text("stop_hook_active") == "true" {
         return Vec::new();
     }
     let text = input.text("last_assistant_message");

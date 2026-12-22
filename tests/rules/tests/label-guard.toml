@@ -48,3 +48,36 @@ rule = "label-guard"
 expect = "block"
 contains = "Greek letters (α, β, γ, ...), Roman numerals"
 input = { hook_event_name = "Stop", last_assistant_message = "- α: x\ni) y" }
+
+# A numeral is a label only with a space after its delimiter.
+[[case]]
+name = "words-that-start-like-a-numeral"
+rule = "label-guard"
+expect = "quiet"
+input = { hook_event_name = "Stop", last_assistant_message = "i.e. という略語の意味\n- vi.mock を使う\nv.1 の形\ni.e.: 補足" }
+
+[[case]]
+name = "roman-list-with-parentheses"
+rule = "label-guard"
+expect = "block"
+contains = "Roman numerals"
+input = { hook_event_name = "Stop", last_assistant_message = "- i) 並列化\n- ii) 先行起動" }
+
+[[case]]
+name = "roman-list-with-a-full-width-space"
+rule = "label-guard"
+expect = "block"
+contains = "Roman numerals"
+input = { hook_event_name = "Stop", last_assistant_message = "iv.　並列化" }
+
+[[case]]
+name = "rewrite"
+rule = "label-guard"
+expect = "quiet"
+input = { hook_event_name = "Stop", stop_hook_active = true, last_assistant_message = "- α: 並列化\n- β: 先行起動\ni. x" }
+
+[[case]]
+name = "first-stop"
+rule = "label-guard"
+expect = "block"
+input = { hook_event_name = "Stop", stop_hook_active = false, last_assistant_message = "- α: 並列化\n- β: 先行起動" }
