@@ -80,16 +80,38 @@ pub fn origin_url(config: &str) -> Option<String> {
     None
 }
 
-/// `owner/repo` of a GitHub URL (https, ssh or scp-like).
+/// The host and the path of a remote's URL: `https://user@host:port/path`
+/// (http and ssh too), or scp-like, `user@host:path`.
+fn host_and_path(url: &str) -> Option<(&str, &str)> {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        let (host, path) = url.split_once(':')?;
+        return Some((host.split_once('@')?.1, path));
+    };
+    if !["https", "http", "ssh"].contains(&scheme) {
+        return None;
+    }
+    // The host ends at the first of these; an `@` after it is no user name.
+    let end = rest.find(['/', '?', '#', '\\'])?;
+    let path = rest[end..].strip_prefix('/')?;
+    let host = rest[..end].rsplit('@').next()?;
+    let host = match host.split_once(':') {
+        Some((host, port)) if port.bytes().all(|b| b.is_ascii_digit()) => host,
+        Some(_) => return None,
+        None => host,
+    };
+    Some((host, path))
+}
+
+/// `owner/repo` of a GitHub URL (https, ssh or scp-like). GitHub takes ssh
+/// at `ssh.github.com` (port 443) too.
 pub fn github_repo(url: &str) -> Option<String> {
-    let rest = [
-        "https://github.com/",
-        "http://github.com/",
-        "ssh://git@github.com/",
-        "git@github.com:",
-    ]
-    .iter()
-    .find_map(|prefix| url.strip_prefix(prefix))?;
+    let (host, rest) = host_and_path(url)?;
+    if !["github.com", "ssh.github.com"]
+        .iter()
+        .any(|name| host.eq_ignore_ascii_case(name))
+    {
+        return None;
+    }
     let rest = rest.trim_end_matches('/');
     let rest = rest.strip_suffix(".git").unwrap_or(rest);
     let mut parts = rest.split('/');
@@ -206,11 +228,33 @@ mod tests {
             "https://github.com/o/r.git",
             "git@github.com:o/r.git",
             "ssh://git@github.com/o/r/",
+            "https://user@github.com/o/r.git",
+            "https://user:token@github.com/o/r",
+            "https://GitHub.com/o/r",
+            "https://github.com:443/o/r",
+            "git@GitHub.com:o/r.git",
+            "ssh://git@ssh.github.com:443/o/r.git",
+            "git@ssh.github.com:o/r.git",
         ] {
             assert_eq!(github_repo(url).as_deref(), Some("o/r"), "{url}");
         }
-        assert_eq!(github_repo("https://gitlab.com/o/r"), None);
-        assert_eq!(github_repo("https://github.com/o"), None);
+        for url in [
+            "https://gitlab.com/o/r",
+            "https://github.com/o",
+            "https://github.com/o/r/x",
+            "https://github.com.example.org/o/r",
+            "https://github.com@example.org/o/r",
+            "https://example.org/@github.com/o/r",
+            "https://example.org?@github.com/o/r",
+            "https://notgithub.com/o/r",
+            "https://gist.github.com/o/r",
+            "git@github.com.example.org:o/r",
+            "https://github.com:x/o/r",
+            "C:/github.com/o/r",
+            "/srv/git/o/r.git",
+        ] {
+            assert_eq!(github_repo(url), None, "{url}");
+        }
     }
 
     #[test]
