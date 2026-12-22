@@ -20,6 +20,7 @@ pub mod docs;
 pub mod explorer;
 pub mod handles;
 pub mod input;
+pub mod needed;
 pub mod once;
 pub mod output;
 pub mod pattern;

@@ -1403,6 +1403,7 @@ dependencies = [
  "lindera",
  "lindera-dictionary",
  "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "sha1_smol",
