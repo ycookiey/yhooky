@@ -164,6 +164,15 @@ fn hands_over_the_rules_of_another_repository() {
     let edit = serde_json::json!({ "file_path": slash(&link.join("a.txt")) });
     assert!(call("s12", "", "Edit", edit, &home).contains("other rule"));
 
+    // A listed folder that is itself a link, for a path through it and for one
+    // to where it leads.
+    let linked = temp.path().join("linked-work");
+    link_dir(&work, &linked);
+    write(&list, &format!("folders = [\"{}\"]\n", slash(&linked)));
+    assert!(read("s13", "", &linked.join("other/sub/a.txt")).contains("other rule"));
+    assert!(read("s14", "", &sub_file).contains("other rule"));
+    set_list("");
+
     // After compacting, the rules are handed over again to the session, and
     // not to a subagent that still has them.
     let compact = serde_json::json!({

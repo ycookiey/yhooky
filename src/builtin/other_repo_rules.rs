@@ -6,17 +6,18 @@
 //! A session that works on another repository never sees that repository's.
 //! This check hands them over as a note, the first time the session (or one
 //! of its subagents, each for itself) reads or edits a file there or runs a
-//! command there. It stops nothing.
+//! command there. It stops nothing: the note comes with the result of that
+//! first call.
 //!
 //! What a CLAUDE.md says is taken as instructions, so only folders named in
 //! a list count: `$OTHER_REPO_RULES_FILE`, else
 //! `~/.claude/hooks/other-repo-rules.toml`. Without the list nothing is done.
 //!
 //! ```toml
-//! folders = ["C:/work"]     # where your repositories are
-//! owners = ["your-name"]    # of repositories with an origin, only those of
-//!                           # these GitHub owners; left out: any origin
-//! skip = ["C:/work/big"]    # folders to leave out
+//! folders = ["~/work"]      # the folders that hold your repositories
+//! owners = ["your-name"]    # if set, leaves out repositories whose origin is
+//!                           # not one of these GitHub owners'
+//! skip = ["~/work/big"]     # folders to leave out
 //! ```
 //!
 //! What was handed over is kept as empty files in
@@ -83,6 +84,16 @@ fn comparable(path: &Path) -> String {
 fn within(path: &str, folder: &str) -> bool {
     path.strip_prefix(folder)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// `~` and `~/x` as the user's own folder and a path in it; other paths as
+/// given.
+fn from_home(path: &str) -> PathBuf {
+    match (path.strip_prefix('~'), crate::home()) {
+        (Some(""), Some(home)) => home,
+        (Some(rest), Some(home)) if rest.starts_with(['/', '\\']) => home.join(&rest[1..]),
+        _ => PathBuf::from(path),
+    }
 }
 
 /// What the call works on: the file, or the folders its commands run in.
@@ -153,10 +164,13 @@ fn rule_files(place: &Path, start: &Path, list: &List) -> Vec<PathBuf> {
             return Vec::new();
         }
     }
+    // Each folder as written and where it leads, as a place read through a
+    // link is taken as given.
     let named = |paths: &[String]| -> Vec<String> {
         paths
             .iter()
-            .map(|p| comparable(&real_path(Path::new(&windows_path(p)))))
+            .map(|p| from_home(&windows_path(p)))
+            .flat_map(|p| [comparable(&p), comparable(&real_path(&p))])
             .collect()
     };
     let (folders, skip) = (named(&list.folders), named(&list.skip));
