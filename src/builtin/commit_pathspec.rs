@@ -119,7 +119,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
     vec![once::deny_once(input, ID, &command, MESSAGE)]
 }
 
-const MESSAGE: &str = "git commit -- <path> は index ではなく作業ツリーの内容を丸ごと commit する。部分 stage(git stage-own-edit)は無視され、同じ file の他の session の未コミットの行も含まれる。部分 stage したなら path の指定を削除し、git diff --cached --name-only で確認して git commit する。file の変更が全部自分のものなら同じコマンドを再実行すれば通る。";
+const MESSAGE: &str = "git commit -- <path> は index ではなく作業ツリーの内容全体を commit する。部分 stage(git stage-own-edit)は無視され、同じ file の他の session の未コミットの行も含まれる。部分 stage したなら path の指定を削除し、git diff --cached --name-only で確認して git commit する。file の変更がすべて自分のものなら同じコマンドを再実行すれば通る。";
 
 #[cfg(test)]
 mod tests {

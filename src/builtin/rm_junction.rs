@@ -217,7 +217,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
     );
     let reason = format!(
         "rm -r の対象 {target} は node_modules を含む。pnpm の node_modules の junction を rm がたどると、\
-         link: 依存先(兄弟の checkout 等)まで削除しうる。cmd //c \"rmdir /s /q C:\\\\path\" で削除する\
+         link: 依存先(同じ階層の checkout 等)まで削除しうる。cmd //c \"rmdir /s /q C:\\\\path\" で削除する\
          (junction はリンクだけが削除される)。{see}"
     );
     vec![Finding::new(ID, Kind::Deny, reason)]

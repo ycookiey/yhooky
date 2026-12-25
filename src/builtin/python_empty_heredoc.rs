@@ -165,7 +165,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
             ""
         };
         let message = format!(
-            "python - に渡す heredoc の中身が空(または空かどうか読み取れない)。空のまま渡すと、Git Bash では python の対話モード(REPL)が起動して終了せず、出力が数百 MB に達する。{why}\
+            "python - に渡す heredoc の中身が空(または空かどうか判定できない)。空のまま渡すと、Git Bash では python の対話モード(REPL)が起動して終了せず、出力が数百 MB に達する。{why}\
              スクリプトは Write でファイルに保存して python <file> で実行する{see}。意図どおりなら同じコマンドを再実行すれば通る。"
         );
         return vec![once::deny_once(input, ID, &command, &message)];

@@ -249,7 +249,7 @@ fn headings(text: &str) -> String {
 fn note(files: &[(PathBuf, String)]) -> String {
     let mut room = LIMIT;
     let mut out = String::from(
-        "会話を始めたフォルダの外にあり、自動では読み込まれない決まりを渡す(会話ごとに 1 回)。それぞれのファイルがあるフォルダの中の作業では、これに従う。",
+        "会話を開始したフォルダの外にあり、自動では読み込まれない規則を渡す(会話ごとに 1 回)。各ファイルがあるフォルダ内の作業では、これに従う。",
     );
     for (file, text) in files {
         let path = file.to_string_lossy().replace('\\', "/");
