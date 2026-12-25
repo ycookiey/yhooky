@@ -21,7 +21,7 @@ const GH_TIMEOUT: Duration = Duration::from_secs(5);
 /// exist yet, the nearest existing folder above it joined with the rest. A
 /// folder reached through a link (a symlink or junction pointing into a
 /// repository) has no `.git` above it until resolved.
-fn real_path(path: &Path) -> PathBuf {
+pub fn real_path(path: &Path) -> PathBuf {
     for dir in path.ancestors() {
         let Ok(real) = dir.canonicalize() else {
             continue;

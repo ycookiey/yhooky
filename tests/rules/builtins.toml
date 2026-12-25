@@ -19,4 +19,5 @@ builtins = [
   "heredoc-size-guard",
   "python-empty-heredoc-guard",
   "commit-pathspec-guard",
+  "other-repo-rules",
 ]

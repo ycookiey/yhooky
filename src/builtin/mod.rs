@@ -20,6 +20,7 @@ pub mod label_series;
 pub mod label_undefined;
 pub mod language;
 pub mod morph;
+pub mod other_repo_rules;
 pub mod pending_marker;
 pub mod phrases;
 pub mod post_push;
@@ -37,7 +38,7 @@ pub mod wago;
 type Check = fn(&Input) -> Vec<Finding>;
 
 /// Every built-in check, by the name a rule file uses.
-pub const ALL: [(&str, Check); 23] = [
+pub const ALL: [(&str, Check); 24] = [
     ("rm-junction-guard", rm_junction::run),
     ("askuser-label-guard", askuser::run),
     ("sendfile-to-ysidepaney", sendfile::run),
@@ -61,6 +62,7 @@ pub const ALL: [(&str, Check); 23] = [
     ("pending-marker-reminder", pending_marker::run),
     ("python-empty-heredoc-guard", python_empty_heredoc::run),
     ("commit-pathspec-guard", commit_pathspec::run),
+    ("other-repo-rules", other_repo_rules::run),
 ];
 
 /// Built-in checks that were removed. A rule file written for an earlier

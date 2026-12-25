@@ -160,6 +160,7 @@ message = '''Use sed-keep-eol instead of sed -i.'''
 | `private-word-guard` | PreToolUse (Bash) | Before `git push`, looks for words that could identify a person in the added lines and commit messages of commits no remote has yet (`HEAD --not --remotes`). On a match, stops once to think it over (once per session, repository and set of words and places found; the same push sent again goes through), and, like `push-check-reminder`, says when other commands chained with the push did not run either. It is not a deny list, so the list can be broad. Words and repositories to skip go in `~/.claude/private-words.toml` (`PRIVATE_WORDS_FILE`) as `words = [...]` and `skip_repos = ["owner/repo"]`. Words of ASCII letters and digits only match at word boundaries, and the name of the repository pushed to is not matched. Without the file it does nothing |
 | `heredoc-size-guard` | PreToolUse (Bash) | Stops once per session and command when a heredoc body is longer than 100 lines and holds single quotes, since the Bash tool's wrapping of the command can fail with `unexpected EOF` and run nothing. Asks to write the file with the Write tool and run it (sent again, it goes through) |
 | `commit-pathspec-guard` | PreToolUse (Bash, PowerShell) | `git commit -- <path>…` commits each file as it is in the working tree, not as staged (`git stage-own-edit` partial staging is ignored), and takes in lines another session left in it. Let through when every path is one file written out (no folder, glob or pathspec magic; a file whose name holds `[`, such as `app/[id]/page.tsx`, counts when git matches no other file with it) and each is as in HEAD, not tracked yet, or as the session's last edit left it (the mark `stage-own-edit-reminder` keeps, so enable both), and none has a `git stage-own-edit begin` copy. Otherwise it stops once per session and command (sent again, it goes through) |
+| `other-repo-rules` | PreToolUse (Read, Edit, Write, MultiEdit, NotebookEdit, Bash, PowerShell), SessionStart | Hands over the `CLAUDE.md` of a repository other than the one the session started in, which Claude Code does not read itself, the first time a file there is read or edited or a command runs there. Stops nothing. Does nothing until you list your folders (see "other-repo-rules" below) |
 | `python-empty-heredoc-guard` | PreToolUse (Bash) | `python -` given a heredoc with nothing in it starts python's interactive mode in Git Bash, which does not end. The python command (its name, or its path written without quotes, and its options up to the `-`) is run as `true` instead (an empty script does nothing either); the heredoc and the rest of the command stay, and a note says so. A heredoc with a script is let through. A command that goes on by its exit status is not rewritten (`true` always succeeds): a `||` on the rest of the line whose next command is not `true` or `:`, or `if`, `elif`, `while`, `until`, `then`, `do`, `case` or `!` in the command; it is stopped as below. Where the command cannot be changed in place (in a quote, subshell or substitution, after `timeout` or `sudo`, or with several heredocs) it stops once per session and command as `deny-once` does |
 | `post-push-reminder` | PostToolUse (Bash) | After a successful push, notes the repository's post-push script |
 | `head-truncation-reminder` | PostToolUse (Bash) | When the output reaches the limit of the last `\| head` (lines, or bytes with `-c`), asks to count the results |
@@ -199,9 +200,32 @@ description = '^live updates for artifact '       # regular expression matching 
 
 A command is matched part by part: the commands it runs, as described under "How commands are read" below. Parts that only prepare (`cd`, `sleep`, `rm`, `echo`, ...) are skipped. Matching is done against the part as written, quotes included.
 
+### other-repo-rules
+
+Claude Code reads the `CLAUDE.md` of the folder a session starts in, of the folders above it, and of those below it. When a session works on another repository, that repository's `CLAUDE.md` is not read. This check adds its text as a note, once per session and file; a subagent gets it for itself, as it does not see what the session was given.
+
+What a `CLAUDE.md` says is followed as instructions, so list only folders whose contents you trust, in `~/.claude/hooks/other-repo-rules.toml` (or the file `OTHER_REPO_RULES_FILE` names). Without this file the check does nothing.
+
+```toml
+folders = ["C:/work"]     # the folders your repositories are in
+owners = ["your-name"]    # of repositories with an `origin`, only those of these GitHub owners (left out: all)
+skip = ["C:/work/big"]    # folders to leave out
+```
+
+- Files: `CLAUDE.md`, `.claude/CLAUDE.md` and `CLAUDE.local.md`, in the folder of the file (or the one a command runs in) and in the folders above it, up to below the listed folder. Lines that import another file (`@path`) are handed over as written. A file read through a link counts as being where the link is; one that is edited, where it leads
+- A worktree that has none (when git ignores the file) gets the main checkout's. A worktree of the repository the session started in gets nothing, as the session already has its rules
+- A note holds up to 8,000 characters. For a file that does not fit it gives the headings and asks to read the whole file before a change
+- Compacting a conversation drops the notes. To hand the rules over again after it, run `yhooky hook` for `SessionStart` too:
+
+```json
+"SessionStart": [
+  { "matcher": "compact", "hooks": [{ "type": "command", "command": "yhooky", "args": ["hook"], "timeout": 10 }] }
+]
+```
+
 ### How commands are read
 
-The built-in checks that ask what a Bash or PowerShell command runs (`rm-junction-guard`, `push-check-reminder`, `private-word-guard`, `post-push-reminder`, `public-repo-writing-reminder`, `wago-verb-reminder`, `git-add-own-check`, `commit-pathspec-guard`, `python-empty-heredoc-guard`, `stage-own-edit-reminder` (for a Bash call) and `turn-state`) read it in two ways. Rules in the rule files match the command's text as written instead, except `rewrite-command` rules, which match each command the first way (see "Rewriting a command"). The reading also says where a command starts in the text, when that is sure, and which heredoc bodies it opens; that is what a rewrite and `python-empty-heredoc-guard` use.
+The built-in checks that ask what a Bash or PowerShell command runs (`rm-junction-guard`, `push-check-reminder`, `private-word-guard`, `post-push-reminder`, `public-repo-writing-reminder`, `wago-verb-reminder`, `git-add-own-check`, `commit-pathspec-guard`, `python-empty-heredoc-guard`, `other-repo-rules`, `stage-own-edit-reminder` (for a Bash call) and `turn-state`) read it in two ways. Rules in the rule files match the command's text as written instead, except `rewrite-command` rules, which match each command the first way (see "Rewriting a command"). The reading also says where a command starts in the text, when that is sure, and which heredoc bodies it opens; that is what a rewrite and `python-empty-heredoc-guard` use.
 
 **Which commands run, and in which folder.** The command is read as the shell would read it:
 
