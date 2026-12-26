@@ -55,7 +55,7 @@ pub(crate) fn names_program(word: &str, name: &str) -> bool {
 /// or nothing when the part is not one. Options before `add` (`-C <dir>`,
 /// `-c <key=value>`) and after it are passed over; after `--` every word is
 /// a path.
-fn added_paths(head: &str) -> Vec<String> {
+pub(super) fn added_paths(head: &str) -> Vec<String> {
     let words = words(head);
     let mut rest = words.iter();
     if !rest.next().is_some_and(|word| names_program(word, "git")) {

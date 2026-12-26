@@ -24,7 +24,11 @@
 //! pathspec magic (`:(…)`, `:!`, `:/`), a path with `$`, backquotes, braces
 //! or a glob with a backslash, a path that is neither a file nor a folder nor
 //! a glob, a file that differs from HEAD and is gone or no longer in the
-//! index, a git that fails, and a folder to commit from that cannot be known:
+//! index, a git that fails, a folder or a glob that would take a new file
+//! after a `git add` of more than files named one by one earlier in the same
+//! command (`git add new && git commit -m x -- .`: the hook runs before the
+//! add, and whose the untracked files are is not known), and a folder to
+//! commit from that cannot be known:
 //! named by a variable that is not filled in or by `$(…)` (`cd $R`, `git -C
 //! "$(…)"`), or reached by `cd -`, `cd` alone or `popd +1` (in PowerShell,
 //! only for a folder or a glob).
@@ -33,7 +37,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use super::git_add_own::{Tracked, named_file, states_of, words};
+use super::git_add_own::{Tracked, added_paths, named_file, names_program, states_of, words};
 use super::stage_own_edit::{Home, as_last_edited, copy_in, mark_key, own_mark, path_hash};
 use crate::input::Input;
 use crate::once;
@@ -95,6 +99,78 @@ fn patterns(dir: &str, path: &str) -> Option<Vec<String>> {
     Some(vec![glob, under])
 }
 
+/// What a part may add to the index beyond files named one by one.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+enum Adds {
+    /// Nothing that was not tracked.
+    Named,
+    /// New files git does not ignore.
+    New,
+    /// New files, also ignored ones (`add -f`).
+    Any,
+}
+
+/// What the part `head`, run in `dir`, adds (see [`Adds`]).
+fn adds(dir: &str, head: &str) -> Adds {
+    let words = words(head);
+    let Some(git) = words.iter().position(|word| names_program(word, "git")) else {
+        return Adds::Named;
+    };
+    let rest = &words[git + 1..];
+    let Some(add) = rest.iter().position(|w| w == "add" || w == "stage") else {
+        return Adds::Named;
+    };
+    let options: Vec<&str> = rest[add + 1..]
+        .iter()
+        .map(String::as_str)
+        .take_while(|w| *w != "--")
+        .filter(|w| w.starts_with('-'))
+        .collect();
+    let has = |long: &str, short: char| {
+        options
+            .iter()
+            .any(|w| *w == long || (!w.starts_with("--") && w.contains(short)))
+    };
+    // `added_paths` reads a part that starts with git; another (`xargs git
+    // add`) names what is not known here.
+    let paths = added_paths(head);
+    let one_by_one = git == 0
+        && !has("--all", 'A')
+        && !options
+            .iter()
+            .any(|w| w.starts_with("--pathspec-from-file"))
+        && paths.iter().all(|path| named_file(dir, path).is_some());
+    // `-u` takes tracked files alone, whatever it is given.
+    if one_by_one || has("--update", 'u') {
+        Adds::Named
+    } else if has("--force", 'f') {
+        Adds::Any
+    } else {
+        Adds::New
+    }
+}
+
+/// Whether there is no untracked file under `specs`, seen from `dir`, that
+/// `adds` could have put in the index by the time of the commit.
+fn nothing_new(dir: &str, specs: &[String], adds: Adds) -> bool {
+    let ignored: &[&str] = match adds {
+        Adds::Named => return true,
+        Adds::New => &["--exclude-standard"],
+        Adds::Any => &[],
+    };
+    Command::new("git")
+        .arg("-C")
+        .arg(windows_path(dir))
+        .args(["ls-files", "-z", "--others"])
+        .args(ignored)
+        .arg("--")
+        .args(specs)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|out| out.status.success() && out.stdout.is_empty())
+}
+
 /// The files that differ from HEAD among those `specs` take, asked from the
 /// folder `dir`. None when git cannot tell, or one of them is not a file that
 /// is there (deleted, or a submodule).
@@ -136,8 +212,9 @@ fn differing(dir: &str, specs: &[String]) -> Option<Vec<PathBuf>> {
 struct Taken {
     /// Files named one by one.
     named: Vec<PathBuf>,
-    /// For each folder committed from, the folders and globs named there.
-    specs: Vec<(String, Vec<String>)>,
+    /// For each folder committed from, the folders and globs named there,
+    /// and what the command adds before.
+    specs: Vec<(String, Vec<String>, Adds)>,
 }
 
 /// None when some path cannot be known.
@@ -147,8 +224,13 @@ fn taken(command: &str, cwd: &str, dialect: Dialect) -> Option<Taken> {
         Dialect::PowerShell => command.into(),
     };
     let mut taken = Taken::default();
+    let mut added = Adds::Named;
     for part in runs_with_dirs(&command, cwd, dialect) {
         let Some(paths) = pathspec(&part.run.text, dialect) else {
+            let here = adds(&part.dir, &part.run.text);
+            if here > added {
+                added = here;
+            }
             continue;
         };
         if part.lost && dialect == Dialect::Bash {
@@ -167,9 +249,13 @@ fn taken(command: &str, cwd: &str, dialect: Dialect) -> Option<Taken> {
                 return None;
             }
             let found = patterns(&part.dir, &path)?;
-            match taken.specs.iter_mut().find(|(dir, _)| *dir == part.dir) {
-                Some((_, specs)) => specs.extend(found),
-                None => taken.specs.push((part.dir.clone(), found)),
+            match taken
+                .specs
+                .iter_mut()
+                .find(|(dir, _, before)| *dir == part.dir && *before == added)
+            {
+                Some((_, specs, _)) => specs.extend(found),
+                None => taken.specs.push((part.dir.clone(), found, added)),
             }
         }
     }
@@ -182,10 +268,13 @@ fn all_own(input: &Input, taken: Taken) -> bool {
     let mut files = named;
     // Files that differ from HEAD: git has to tell what each of them is.
     let from = files.len();
-    for (dir, specs) in specs {
+    for (dir, specs, added) in specs {
         let Some(found) = differing(&dir, &specs) else {
             return false;
         };
+        if !nothing_new(&dir, &specs, added) {
+            return false;
+        }
         files.extend(found);
     }
     let states = states_of(input, &files);

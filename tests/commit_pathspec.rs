@@ -388,3 +388,54 @@ fn a_folder_or_a_glob_is_judged_by_the_files_that_differ() {
     std::fs::write(store.join(hash), "two\n").unwrap();
     assert_eq!(s.commit("git commit -m y -- own").len(), 1);
 }
+
+#[test]
+fn new_files_the_command_adds_first_are_not_taken_by_a_folder() {
+    let root = tempfile::tempdir().unwrap();
+    let s = setup(root.path(), "added", &["tool/a.py", "tool/b.py"]);
+    let write = |file: &str, text: &str| {
+        std::fs::create_dir_all(s.repo.join(file).parent().unwrap()).unwrap();
+        std::fs::write(s.repo.join(file), text).unwrap();
+    };
+    write("tool/a.py", "two\n");
+    s.mark_as_edited("tool/a.py", "two\n");
+    write("tool/mine.py", "new\n");
+    let commit = |add: &str| format!("{add}git commit -q -m x -- tool");
+    for add in [
+        "",
+        "git add tool/mine.py; ",
+        "git add -N tool/mine.py && git status --short; ",
+        "git add -u; ",
+        "git add -u tool && ",
+    ] {
+        assert!(s.commit(&commit(add)).is_empty(), "{add}");
+    }
+    // Another session's reports, not tracked yet.
+    write("tool/runs/1/report.md", "new\n");
+    // Not added: the commit leaves them.
+    for add in ["", "git add tool/mine.py; "] {
+        assert!(s.commit(&commit(add)).is_empty(), "{add}");
+    }
+    for add in [
+        "git add tool; ",
+        "git add -N tool/{a,b}.py tool/runs/1 && ",
+        "git add -A && ",
+        "git add . && ",
+        "git add 'tool/*.py' tool/runs && ",
+        "git ls-files -o | xargs git add; ",
+        "cd tool && git add runs && cd .. && ",
+        "if git add runs; then :; fi; ",
+    ] {
+        let command = commit(add);
+        let found = s.commit(&command);
+        assert_eq!(found.len(), 1, "{command}");
+        assert!(matches!(found[0].kind, Kind::Deny), "{command}");
+    }
+    // An ignored file comes in with `-f` alone.
+    std::fs::remove_dir_all(s.repo.join("tool/runs")).unwrap();
+    std::fs::remove_file(s.repo.join("tool/mine.py")).unwrap();
+    write("tool/x.log", "new\n");
+    write(".git/info/exclude", "*.log\n");
+    assert!(s.commit(&commit("git add tool; ")).is_empty());
+    assert_eq!(s.commit(&commit("git add -f tool; ")).len(), 1);
+}
