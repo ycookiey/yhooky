@@ -9,8 +9,11 @@
 //! changes that are this session's own.
 //!
 //! Before a Bash call that may write (not `ls`, `cat`, `grep`, `git diff`
-//! and the like, which start no git), the tracked files its text names (at
-//! most 20) are looked at: is the file as in HEAD, or as this session's
+//! and the like, which start no git), the tracked files its text names are
+//! looked at, at most 20: those on the command line first (with the
+//! variables the command sets itself filled in, src/vars.rs), then those
+//! named in the scripts and code it runs (`script_files`). Each of them is
+//! looked at: is the file as in HEAD, or as this session's
 //! last edit left it (the mark's hash), or neither (the changes in it may be
 //! another session's)? That is kept per `tool_use_id`. After the call, a
 //! file whose content changed and that was one of the first two gets its
@@ -20,8 +23,14 @@
 //! A call that ran longer than a minute (`duration_ms`) and a call that
 //! ran in the background write nothing: the longer it ran, the likelier
 //! another session changed the same file meanwhile. A file the command
-//! changes without naming it (a script that writes elsewhere) is not
-//! looked at.
+//! changes without naming it, on the command line or in a script it can
+//! read (a name put together from parts, a module the script imports), is
+//! not looked at.
+//!
+//! Known weakness, accepted: a file the command names and does not change,
+//! which another session changes while the call runs, gets this session's
+//! mark. A script names more files than a command line, so more are exposed
+//! to it, for as long as the call takes (at most a minute).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,12 +42,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::git_add_own::{Tracked, named_file, states_of, words};
+use super::script_files;
 use super::stage_own_edit::{
     CHANGED, Home, as_last_edited, content_hash, mark_key, own_mark, session,
 };
 use crate::input::Input;
-use crate::repo::parts_with_dirs;
-use crate::shell;
+use crate::repo::runs_with_dirs;
+use crate::shell::{self, Dialect};
+use crate::vars;
 
 /// How many files a call is looked at for.
 const MAX_FILES: usize = 20;
@@ -159,7 +170,7 @@ const GIT_READ_ONLY: &[&str] = &[
     "config",
 ];
 
-/// Whether one command (as [`parts_with_dirs`] gives it) only reads. A
+/// Whether one command (as [`runs_with_dirs`] gives it) only reads. A
 /// wrong "no" costs one more look with git; a wrong "yes" leaves a change
 /// unremembered, so that `git add` of it stops; what is not known to read
 /// only counts as writing.
@@ -244,13 +255,17 @@ pub(super) fn before(input: &Input) {
         return;
     };
     forget_old(record.parent());
+    let command = vars::expand(&command);
+    let parts = runs_with_dirs(&command, &input.cwd(), Dialect::Bash);
     let mut files: Vec<PathBuf> = Vec::new();
-    'parts: for (dir, head) in parts_with_dirs(&command, &input.cwd()) {
-        if reads_only(&head) {
+    let mut writes = false;
+    'parts: for part in &parts {
+        if reads_only(&part.run.text) {
             continue;
         }
-        for word in words(&head) {
-            let Some(file) = named_file(&dir, operand(&word)) else {
+        writes = true;
+        for word in words(&part.run.text) {
+            let Some(file) = named_file(&part.dir, operand(&word)) else {
                 continue;
             };
             if !files.contains(&file) {
@@ -258,6 +273,13 @@ pub(super) fn before(input: &Input) {
             }
             if files.len() >= MAX_FILES {
                 break 'parts;
+            }
+        }
+    }
+    if writes && files.len() < MAX_FILES {
+        for file in script_files::named(&parts) {
+            if !files.contains(&file) {
+                files.push(file);
             }
         }
     }
@@ -295,6 +317,9 @@ pub(super) fn before(input: &Input) {
             file: file.to_string_lossy().into_owned(),
             key,
         });
+        if seen.len() >= MAX_FILES {
+            break;
+        }
     }
     if seen.is_empty() {
         return;

@@ -382,3 +382,142 @@ fn only_the_first_twenty_files_are_looked_at() {
     assert!(s.mark(&repo, "f19.md").exists());
     assert!(!s.mark(&repo, "f20.md").exists());
 }
+
+/// Runs `command` as a Bash call that writes `two` to `files`, and gives
+/// which of them got a mark.
+fn marked(s: &Session, id: &str, command: &str, files: &[&str]) -> Vec<bool> {
+    for file in files {
+        git(&s.repo, &["checkout", "-q", "--", file]);
+        let _ = std::fs::remove_file(s.mark(&s.repo, file));
+    }
+    s.bash(
+        command,
+        id,
+        || {
+            for file in files {
+                write(&s.repo, file, "two\n");
+            }
+        },
+        json!({ "duration_ms": 5 }),
+    );
+    files
+        .iter()
+        .map(|file| s.mark(&s.repo, file).exists())
+        .collect()
+}
+
+fn repo_with_folders(root: &Path, files: &[&str]) -> PathBuf {
+    for file in files {
+        std::fs::create_dir_all(root.join("r").join(file).parent().unwrap()).unwrap();
+    }
+    repo_with(root, "r", files)
+}
+
+#[test]
+fn files_a_script_names_are_looked_at() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = repo_with_folders(root.path(), &["a.md", "docs/plan.md", "b.md"]);
+    let out = root.path().join("scripts");
+    std::fs::create_dir_all(&out).unwrap();
+    write(&out, "fix.py", "open('docs/plan.md', 'w')\n");
+    write(&out, "fix.sh", "echo two > docs/plan.md\n");
+    write(
+        &out,
+        "dir.py",
+        "D = 'docs'\nopen(D + '/plan.md', 'w')\nopen(f'{D}/plan.md')\n",
+    );
+    write(
+        &out,
+        "chdir.js",
+        "process.chdir(\"docs\"); fs.writeFileSync(\"plan.md\", x)\n",
+    );
+    let out = out.to_string_lossy().replace('\\', "/");
+    let s = Session::new(&repo, "scripts");
+    for (n, command) in [
+        format!("python {out}/fix.py"),
+        format!("python -E -B -X utf8 {out}/fix.py"),
+        format!("node {out}/chdir.js"),
+        format!("bash -x {out}/fix.sh"),
+        format!("{out}/fix.sh"),
+        format!("python {out}/dir.py"),
+        format!("S={out}; python \"$S/fix.py\""),
+        "D=docs; sed-keep-eol 's/one/two/' $D/plan.md".to_string(),
+        "python - <<'EOF'\nopen('docs/plan.md', 'w')\nEOF".to_string(),
+        "python -c \"open('docs/plan.md', 'w')\"".to_string(),
+        "cat > new.py <<'EOF'\nopen('docs/plan.md', 'w')\nEOF\npython new.py".to_string(),
+        "cat <<'EOF' | python\nopen('docs/plan.md', 'w')\nEOF".to_string(),
+        // Named from the top of the repository, run from a folder of it.
+        format!("cd docs && python {out}/fix.py"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let found = marked(
+            &s,
+            &format!("toolu_s{n}"),
+            command,
+            &["docs/plan.md", "b.md"],
+        );
+        assert_eq!(found, [true, false], "{command}");
+    }
+}
+
+#[test]
+fn a_script_does_not_make_others_changes_own() {
+    let root = tempfile::tempdir().unwrap();
+    let repo = repo_with_folders(root.path(), &["docs/plan.md", "a.md"]);
+    write(root.path(), "fix.py", "open('docs/plan.md', 'w')\n");
+    let script = root
+        .path()
+        .join("fix.py")
+        .to_string_lossy()
+        .replace('\\', "/");
+    let s = Session::new(&repo, "script-not-own");
+    // Dirty before the script ran.
+    write(&repo, "docs/plan.md", "other\n");
+    s.bash(
+        &format!("python {script}"),
+        "toolu_n1",
+        || write(&repo, "docs/plan.md", "two\n"),
+        json!({ "duration_ms": 5 }),
+    );
+    assert!(!s.mark(&repo, "docs/plan.md").exists());
+    assert_eq!(s.add("docs/plan.md").len(), 1);
+    // Named, not changed.
+    git(&repo, &["checkout", "-q", "--", "docs/plan.md"]);
+    s.bash(
+        &format!("python {script}"),
+        "toolu_n2",
+        || {},
+        json!({ "duration_ms": 5 }),
+    );
+    assert!(!s.mark(&repo, "docs/plan.md").exists());
+    // Text that no interpreter runs, and a name the command cannot fill in.
+    for (n, command) in [
+        "cat > notes.py <<'EOF'\nopen('docs/plan.md', 'w')\nEOF\npython --version x",
+        "git commit -q -F - <<'EOF'\nchange 'docs/plan.md'\nEOF\npython x.py",
+        "(D=docs); cp x $D/plan.md",
+        "if t; then D=docs; fi; cp x $D/plan.md",
+        "python -m tool",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let found = marked(&s, &format!("toolu_m{n}"), command, &["docs/plan.md"]);
+        assert_eq!(found, [false], "{command}");
+    }
+}
+
+#[test]
+fn files_the_command_names_come_before_those_of_a_script() {
+    let root = tempfile::tempdir().unwrap();
+    let names: Vec<String> = (0..22).map(|n| format!("f{n:02}.md")).collect();
+    let mut refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    refs.push("z.md");
+    let repo = repo_with(root.path(), "r", &refs);
+    let s = Session::new(&repo, "order");
+    let list: String = names.iter().map(|name| format!("'{name}'\n")).collect();
+    let command = format!("python - <<'EOF'\n{list}EOF\ncp x z.md");
+    let found = marked(&s, "toolu_o", &command, &["z.md", "f18.md", "f19.md"]);
+    assert_eq!(found, [true, true, false]);
+}

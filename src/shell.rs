@@ -2233,6 +2233,14 @@ pub(crate) fn split_heredocs(command: &str) -> (String, Vec<String>) {
     (kept, parser.bodies.into_iter().map(|b| b.text).collect())
 }
 
+/// Where the heredoc bodies of `command` (Bash) and their end lines are, as
+/// byte ranges.
+pub(crate) fn heredoc_ranges(command: &str) -> Vec<(usize, usize)> {
+    let mut parser = Parser::root(command, Dialect::Bash, SHELLS);
+    parser.list(&[], None, 0);
+    parser.bodies.iter().map(|b| (b.start, b.end)).collect()
+}
+
 /// The PowerShell command with each here-string (`@'…'@`, `@"…"@`) as an
 /// empty string, and the texts of the here-strings.
 pub(crate) fn split_here_strings(command: &str) -> (String, Vec<String>) {

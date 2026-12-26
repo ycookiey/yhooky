@@ -3,9 +3,7 @@
 //! `git commit -- <path>` takes the file from the working tree, not from the
 //! index, so lines staged on their own (`git stage-own-edit`) stop mattering,
 //! and the uncommitted lines another session left in the same file go in
-//! too. The call is let through when every path is one file, named as it is
-//! (no folder, no glob, no pathspec magic; a file whose name holds `[` counts
-//! when git matches no other file with it) and each file is
+//! too. The call is let through when every file the paths take is
 //!
 //! - as in HEAD,
 //! - not tracked by git yet, or
@@ -16,17 +14,34 @@
 //! and none has a copy kept by `git stage-own-edit begin`. Anything else is
 //! stopped once per session and command, as a rule with `deny-once` stops
 //! it: the same command sent again goes through.
+//!
+//! A path may name a file, a folder or a glob. For a folder or a glob, git is
+//! asked which files under it differ from HEAD (once for each folder the
+//! command commits from), and each of them is judged. An unquoted glob, which
+//! bash expands itself, is given to git together with `<glob>/*`, for the
+//! folders it may expand to. In Bash, a variable the command sets itself is
+//! filled in first (src/vars.rs). Stopped as something that cannot be known:
+//! pathspec magic (`:(…)`, `:!`, `:/`), a path with `$`, backquotes, braces
+//! or a glob with a backslash, a path that is neither a file nor a folder nor
+//! a glob, a file that differs from HEAD and is gone or no longer in the
+//! index, a git that fails, and a folder to commit from that cannot be known:
+//! named by a variable that is not filled in or by `$(…)` (`cd $R`, `git -C
+//! "$(…)"`), or reached by `cd -`, `cd` alone or `popd +1` (in PowerShell,
+//! only for a folder or a glob).
 
+use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use super::git_add_own::{Tracked, named_file, states_of, words};
-use super::stage_own_edit::{Home, as_last_edited, copy_in, git, mark_key, own_mark, path_hash};
+use super::stage_own_edit::{Home, as_last_edited, copy_in, mark_key, own_mark, path_hash};
 use crate::input::Input;
 use crate::once;
 use crate::output::Finding;
-use crate::repo::parts_with_dirs_in;
+use crate::repo::{resolve, runs_with_dirs};
 use crate::shell::{Dialect, without_redirects};
 use crate::text::windows_path;
+use crate::vars;
 
 const ID: &str = "commit-pathspec-guard";
 
@@ -54,15 +69,145 @@ fn pathspec(head: &str, dialect: Dialect) -> Option<Vec<String>> {
     (!paths.is_empty()).then_some(paths)
 }
 
-/// Whether git may take `path`, the name of a file, for other files too: as
-/// a pattern, `app/[id]/page.tsx` also names `app/i/page.tsx`.
-fn matches_more(dir: &str, path: &str) -> bool {
-    path.contains('[')
-        && git(
-            Path::new(&windows_path(dir)),
-            &["ls-files", "--", &windows_path(path)],
-        )
-        .is_none_or(|files| files.lines().count() > 1)
+/// What git is asked about for `path`, a folder or a glob (also a file whose
+/// name holds `[`, which git takes as a glob too). None for anything else,
+/// and for what git would not read as the shell hands it on.
+fn patterns(dir: &str, path: &str) -> Option<Vec<String>> {
+    if path.starts_with(':') || path.contains(['$', '`', '{', '}']) {
+        return None;
+    }
+    let path = if path.starts_with('~') {
+        resolve(dir, path)
+    } else {
+        path.to_string()
+    };
+    let slashed = path.replace('\\', "/");
+    if Path::new(&windows_path(&resolve(dir, &slashed).replace('\\', "/"))).is_dir() {
+        return Some(vec![windows_path(&slashed)]);
+    }
+    // A backslash escapes for bash and for git, not the same way; extended
+    // globs (`@(a|b)`) are bash's alone.
+    if !path.contains(['*', '?', '[']) || path.contains(['\\', '(']) {
+        return None;
+    }
+    let glob = windows_path(path.trim_end_matches('/'));
+    let under = format!("{glob}/*");
+    Some(vec![glob, under])
+}
+
+/// The files that differ from HEAD among those `specs` take, asked from the
+/// folder `dir`. None when git cannot tell, or one of them is not a file that
+/// is there (deleted, or a submodule).
+fn differing(dir: &str, specs: &[String]) -> Option<Vec<PathBuf>> {
+    let dir = windows_path(dir);
+    // The top git prints paths from: the folder with `.git` above the one
+    // `dir` really is (a link or a junction taken to where it leads).
+    let real = fs::canonicalize(&dir).ok()?;
+    let real = real.to_string_lossy();
+    let real = Path::new(real.strip_prefix(r"\\?\").unwrap_or(&real));
+    let top = real
+        .ancestors()
+        .find(|folder| folder.join(".git").exists())?;
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .args(["diff", "--name-only", "-z", "--no-renames", "--no-relative"])
+        .args(["--no-textconv", "HEAD", "--"])
+        .args(specs)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())?;
+    let top = top.to_string_lossy().replace('\\', "/");
+    let top = top.trim_end_matches('/');
+    out.stdout
+        .split(|byte| *byte == 0)
+        .filter(|rel| !rel.is_empty())
+        .map(|rel| {
+            let file = PathBuf::from(format!("{top}/{}", std::str::from_utf8(rel).ok()?));
+            file.is_file().then_some(file)
+        })
+        .collect()
+}
+
+/// What the `git commit -- <path>` parts of a command take.
+#[derive(Default)]
+struct Taken {
+    /// Files named one by one.
+    named: Vec<PathBuf>,
+    /// For each folder committed from, the folders and globs named there.
+    specs: Vec<(String, Vec<String>)>,
+}
+
+/// None when some path cannot be known.
+fn taken(command: &str, cwd: &str, dialect: Dialect) -> Option<Taken> {
+    let command = match dialect {
+        Dialect::Bash => vars::expand(command),
+        Dialect::PowerShell => command.into(),
+    };
+    let mut taken = Taken::default();
+    for part in runs_with_dirs(&command, cwd, dialect) {
+        let Some(paths) = pathspec(&part.run.text, dialect) else {
+            continue;
+        };
+        if part.lost && dialect == Dialect::Bash {
+            return None;
+        }
+        // PowerShell judges a file named one by one as it did before; a
+        // folder or a glob needs the folder to be known.
+        for path in paths {
+            let file = named_file(&part.dir, &path);
+            let more = file.is_none() || path.contains('[');
+            taken.named.extend(file);
+            if !more {
+                continue;
+            }
+            if part.lost {
+                return None;
+            }
+            let found = patterns(&part.dir, &path)?;
+            match taken.specs.iter_mut().find(|(dir, _)| *dir == part.dir) {
+                Some((_, specs)) => specs.extend(found),
+                None => taken.specs.push((part.dir.clone(), found)),
+            }
+        }
+    }
+    Some(taken)
+}
+
+/// Whether every file `taken` commits is surely as it may be committed.
+fn all_own(input: &Input, taken: Taken) -> bool {
+    let Taken { named, specs } = taken;
+    let mut files = named;
+    // Files that differ from HEAD: git has to tell what each of them is.
+    let from = files.len();
+    for (dir, specs) in specs {
+        let Some(found) = differing(&dir, &specs) else {
+            return false;
+        };
+        files.extend(found);
+    }
+    let states = states_of(input, &files);
+    files
+        .iter()
+        .zip(states)
+        .enumerate()
+        .all(|(n, (file, state))| {
+            // Named, and not tracked (or no repository): git takes a new file
+            // as it is. Among those that differ from HEAD, one git does not
+            // track is one taken out of the index.
+            let Some(Tracked {
+                home: Home { top, store },
+                rel,
+                unchanged,
+            }) = state
+            else {
+                return n < from;
+            };
+            let begun = copy_in(&store, &path_hash(&rel), &input.text("session_id")).is_file();
+            !begun && (unchanged || as_last_edited(&own_mark(input, &mark_key(&top, &rel)), file))
+        })
 }
 
 pub fn run(input: &Input) -> Vec<Finding> {
@@ -78,42 +223,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
     if !command.contains("commit") || !command.contains("--") {
         return Vec::new();
     }
-    let mut files: Vec<PathBuf> = Vec::new();
-    let mut stop = false;
-    for (dir, head) in parts_with_dirs_in(&command, &input.cwd(), dialect) {
-        let Some(paths) = pathspec(&head, dialect) else {
-            continue;
-        };
-        for path in paths {
-            match named_file(&dir, &path) {
-                Some(file) if !matches_more(&dir, &path) => files.push(file),
-                _ => stop = true,
-            }
-        }
-    }
-    if files.is_empty() && !stop {
-        return Vec::new();
-    }
-    if !stop {
-        for (file, state) in files.iter().zip(states_of(input, &files)) {
-            // Not tracked (or no repository): git takes a new file as it is.
-            let Some(Tracked {
-                home: Home { top, store },
-                rel,
-                unchanged,
-            }) = state
-            else {
-                continue;
-            };
-            let begun = copy_in(&store, &path_hash(&rel), &input.text("session_id")).is_file();
-            let own = unchanged || as_last_edited(&own_mark(input, &mark_key(&top, &rel)), file);
-            if begun || !own {
-                stop = true;
-                break;
-            }
-        }
-    }
-    if !stop {
+    if taken(&command, &input.cwd(), dialect).is_some_and(|taken| all_own(input, taken)) {
         return Vec::new();
     }
     vec![once::deny_once(input, ID, &command, MESSAGE)]

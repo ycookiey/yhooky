@@ -69,8 +69,8 @@ impl Setup {
     }
 }
 
-/// A file whose name holds `[` (`app/[id]/page.tsx`) is that file, unless
-/// git would take the name as a pattern for others too.
+/// A file whose name holds `[` (`app/[id]/page.tsx`) is that file, and what
+/// else git takes the name for as a pattern is judged with it.
 #[test]
 fn a_file_named_with_brackets_is_a_file() {
     let root = tempfile::tempdir().unwrap();
@@ -97,8 +97,11 @@ fn a_file_named_with_brackets_is_a_file() {
             .is_empty()
     );
     assert!(add("git add 'app/[id]/page.tsx'").is_empty());
-    // It commits lib/i/page.tsx as well.
-    let lib = s.commit("git commit -m x -- 'lib/[id]/page.tsx'");
+    // It commits lib/i/page.tsx as well, which here holds changes.
+    let lib = "git commit -m x -- 'lib/[id]/page.tsx'";
+    assert!(s.commit(lib).is_empty());
+    std::fs::write(repo.join("lib/i/page.tsx"), "two\n").unwrap();
+    let lib = s.commit(lib);
     assert_eq!(lib.len(), 1);
     assert!(matches!(lib[0].kind, Kind::Deny));
     // With changes this session is not known to have made.
@@ -160,6 +163,7 @@ fn lets_through_only_files_that_are_surely_the_sessions_own() {
         "git commit -m x -- sub/in.md",
         "cd sub && git commit -m x -- in.md",
         "git -C sub commit -m x -- in.md",
+        "git commit -m x -- sub",
         "git commit -m x",
         "git commit -m 'x -- other.md'",
         "git log -- other.md",
@@ -175,7 +179,6 @@ fn lets_through_only_files_that_are_surely_the_sessions_own() {
         "git commit -m x -- other.md",
         "git commit -m x -- own.md other.md",
         "git commit -m x -- begun.md",
-        "git commit -m x -- sub",
         "git commit -m x -- '*.md'",
         "git commit -m x -- missing.md",
         "git commit -m x -- .",
@@ -219,4 +222,169 @@ fn lets_through_only_files_that_are_surely_the_sessions_own() {
     // PowerShell is read as well.
     let found = commit_pathspec::run(&s.input("PowerShell", "git commit -m x -- own.md"));
     assert!(matches!(found[0].kind, Kind::Deny), "{found:?}");
+}
+
+/// A repository with `files` committed, and a session in it.
+fn setup(root: &Path, name: &str, files: &[&str]) -> Setup {
+    let repo = root.join("r");
+    for file in files {
+        std::fs::create_dir_all(repo.join(file).parent().unwrap()).unwrap();
+        std::fs::write(repo.join(file), "one\n").unwrap();
+    }
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    Setup {
+        cwd: repo.to_string_lossy().replace('\\', "/"),
+        repo: repo.clone(),
+        session: format!("{name}-{}", common::run_id()),
+    }
+}
+
+#[test]
+fn a_variable_the_command_sets_is_filled_in() {
+    let root = tempfile::tempdir().unwrap();
+    let s = setup(
+        root.path(),
+        "vars",
+        &["docs/own.md", "docs/other.md", "a.md"],
+    );
+    std::fs::write(s.repo.join("docs/own.md"), "two\n").unwrap();
+    std::fs::write(s.repo.join("docs/other.md"), "two\n").unwrap();
+    s.mark_as_edited("docs/own.md", "two\n");
+    let top = s.cwd.clone();
+    for command in [
+        "P=docs; git commit -m x -- $P/own.md".to_string(),
+        "P=\"docs\"; git commit -m x -- \"${P}/own.md\"".to_string(),
+        "P='docs'\nR=$P/own.md\ngit commit -m x -- $R".to_string(),
+        format!("R='{top}'; git -C \"$R\" commit -m x -- docs/own.md"),
+        format!("R='{top}' && cd $R && git commit -m x -- docs/own.md"),
+    ] {
+        assert!(s.commit(&command).is_empty(), "{command}");
+    }
+    for command in [
+        "P=docs; git commit -m x -- $P/other.md".to_string(),
+        "git commit -m x -- $P/own.md".to_string(),
+        "(P=docs); git commit -m x -- $P/own.md".to_string(),
+        "if true; then P=docs; fi; git commit -m x -- $P/own.md".to_string(),
+        "false || P=docs; git commit -m x -- $P/own.md".to_string(),
+        "P=docs; git commit -m x -- '$P/own.md'".to_string(),
+        "P=$(echo docs); git commit -m x -- $P/own.md".to_string(),
+        // Files as in HEAD, were the folder the one the hook runs in.
+        "git -C \"$R\" commit -m x -- a.md".to_string(),
+        "cd $R && git commit -m x -- a.md".to_string(),
+        "R=$(pwd); cd \"$R\"; git commit -m x -- a.md".to_string(),
+    ] {
+        let found = s.commit(&command);
+        assert_eq!(found.len(), 1, "{command}");
+        assert!(matches!(found[0].kind, Kind::Deny), "{command}");
+    }
+}
+
+#[test]
+fn a_folder_or_a_glob_is_judged_by_the_files_that_differ() {
+    let root = tempfile::tempdir().unwrap();
+    let s = setup(
+        root.path(),
+        "folders",
+        &[
+            "own/a.md",
+            "own/deep/b.md",
+            "mixed/a.md",
+            "mixed/deep/other.md",
+            "sob/other.md",
+            "sab.md",
+            "gone/a.md",
+            "kept/a.md",
+        ],
+    );
+    let write = |file: &str, text: &str| std::fs::write(s.repo.join(file), text).unwrap();
+    for file in [
+        "own/a.md",
+        "own/deep/b.md",
+        "mixed/a.md",
+        "mixed/deep/other.md",
+        "sob/other.md",
+        "gone/a.md",
+    ] {
+        write(file, "two\n");
+    }
+    for file in ["own/a.md", "own/deep/b.md", "mixed/a.md", "gone/a.md"] {
+        s.mark_as_edited(file, "two\n");
+    }
+    write("own/new.md", "new\n");
+    std::fs::remove_file(s.repo.join("gone/a.md")).unwrap();
+    // Still on disk, taken out of the index by another session.
+    git(&s.repo, &["rm", "-q", "--cached", "kept/a.md"]);
+    for command in [
+        "git commit -m x -- own",
+        "git commit -m x -- own/",
+        "git commit -m x -- 'own/*.md'",
+        "git commit -m x -- own/*.md",
+        "git commit -m x -- ow?",
+        "cd own && git commit -m x -- .",
+        "cd own && git commit -m x -- '*.md'",
+        "git -C own commit -m x -- deep",
+        "git commit -m x -- own mixed/a.md",
+        "P=ow; git commit -m x -- \"$P\"n",
+    ] {
+        assert!(s.commit(command).is_empty(), "{command}");
+    }
+    for command in [
+        "git commit -m x -- mixed",
+        "git commit -m x -- 'mixed/*.md'",
+        "git commit -m x -- .",
+        "git commit -m x -- own mixed",
+        // To bash `s?b` is the folder `sob`, to git the file `sab.md` is no
+        // match either.
+        "git commit -m x -- s?b",
+        "git commit -m x -- gone",
+        "git commit -m x -- kept",
+        "git commit -m x -- own/{a,deep}",
+        "git commit -m x -- ':!mixed'",
+        "git commit -m x -- missing",
+        "git commit -m x -- ../outside/*",
+        "cd own && git commit -m x -- ../mixed",
+    ] {
+        let found = s.commit(command);
+        assert_eq!(found.len(), 1, "{command}");
+        assert!(matches!(found[0].kind, Kind::Deny), "{command}");
+    }
+    // The folder committed from cannot be known.
+    for command in [
+        "cd own && git commit -m x -- .",
+        "git -C own commit -m x -- .",
+    ] {
+        assert!(s.commit(command).is_empty(), "{command}");
+    }
+    for command in [
+        "cd own && cd \"$(git rev-parse --show-toplevel)\" && git commit -m x -- .",
+        "cd own && git -C \"$(git rev-parse --show-toplevel)\" commit -m x -- .",
+        "cd own && cd `git rev-parse --show-toplevel` && git commit -m x -- .",
+        "cd own; cd -; git commit -m x -- .",
+        "cd own; cd; git commit -m x -- .",
+        "cd own; popd +1; git commit -m x -- .",
+    ] {
+        let found = s.commit(command);
+        assert_eq!(found.len(), 1, "{command}");
+        assert!(matches!(found[0].kind, Kind::Deny), "{command}");
+    }
+    // PowerShell, which fills no variable in.
+    let shell = |command: &str| commit_pathspec::run(&s.input("PowerShell", command));
+    assert!(shell("git commit -m x -- own").is_empty());
+    assert!(shell("cd $R; git commit -m x -- own/a.md").is_empty());
+    for command in [
+        "cd $R; git commit -m x -- own",
+        "git -C $R commit -m x -- 'own/*.md'",
+    ] {
+        let found = shell(command);
+        assert_eq!(found.len(), 1, "{command}");
+        assert!(matches!(found[0].kind, Kind::Deny), "{command}");
+    }
+    // A copy kept by `begin` stops the folder too.
+    let store = s.repo.join(".git").join("stage-own-edit");
+    std::fs::create_dir_all(&store).unwrap();
+    let hash = sha1_smol::Sha1::from("own/a.md").digest().to_string();
+    std::fs::write(store.join(hash), "two\n").unwrap();
+    assert_eq!(s.commit("git commit -m y -- own").len(), 1);
 }

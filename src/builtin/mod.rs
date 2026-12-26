@@ -29,6 +29,7 @@ pub mod public_writing;
 pub mod push_check;
 pub mod python_empty_heredoc;
 pub mod rm_junction;
+mod script_files;
 pub mod sendfile;
 pub(crate) mod shell_edits;
 pub mod stage_own_edit;

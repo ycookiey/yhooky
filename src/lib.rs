@@ -30,6 +30,7 @@ pub mod rules;
 pub mod shell;
 pub mod text;
 pub mod text_lint;
+mod vars;
 
 use input::Input;
 use output::Finding;
