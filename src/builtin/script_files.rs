@@ -27,7 +27,7 @@ const MAX_BYTES: usize = 256 * 1024;
 const MAX_TEXTS: usize = 8;
 /// How many files are taken from the texts.
 pub(super) const MAX_FOUND: usize = 60;
-/// How many paths are looked up on the disk.
+/// How many folders are listed and names looked up on the disk.
 const MAX_LOOKS: usize = 1500;
 /// How many folders named in a text paths are tried from.
 const MAX_FOLDERS: usize = 6;
@@ -280,8 +280,10 @@ fn candidates(text: &str) -> Vec<&str> {
 #[derive(Default)]
 struct Looks {
     count: usize,
-    /// Whether each folder is there.
-    folders: HashMap<String, bool>,
+    /// The names in each folder asked about, in lower case; None when it
+    /// cannot be listed. A text names hundreds of words that are no file,
+    /// and one listing answers for all of those in a folder.
+    listed: HashMap<String, Option<HashSet<String>>>,
     /// Whether each folder is in a repository.
     tracked: HashMap<String, bool>,
     /// The share (`//host/name`) the part runs in, when it runs in one.
@@ -295,38 +297,58 @@ fn share_of(path: &str) -> Option<String> {
 }
 
 impl Looks {
-    fn folder(&mut self, path: &str) -> bool {
+    /// Whether the folder above `path` holds its last name, in any case.
+    fn holds(&mut self, path: &str) -> bool {
         // A look-up on another machine can use up the hook's time, and a
         // text names such paths without meaning a file (`url=//host/x`).
         if path.starts_with("//") && share_of(path) != self.share {
             return false;
         }
-        if let Some(&known) = self.folders.get(path) {
-            return known;
-        }
-        if self.count >= MAX_LOOKS {
+        let Some((parent, name)) = path.rsplit_once('/') else {
             return false;
+        };
+        if !self.listed.contains_key(parent) {
+            if self.count >= MAX_LOOKS {
+                return false;
+            }
+            self.count += 1;
+            // `C:` alone is the drive's current folder, not its root.
+            let names = fs::read_dir(format!("{parent}/")).ok().map(|entries| {
+                entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
+                    .collect()
+            });
+            self.listed.insert(parent.to_string(), names);
         }
-        self.count += 1;
-        let is = Path::new(path).is_dir();
-        self.folders.insert(path.to_string(), is);
-        is
+        self.listed[parent]
+            .as_ref()
+            .is_some_and(|names| names.contains(&name.to_lowercase()))
+    }
+
+    /// Takes one from the looks left, if any is.
+    fn look(&mut self) -> bool {
+        let left = self.count < MAX_LOOKS;
+        self.count += usize::from(left);
+        left
+    }
+
+    fn folder(&mut self, path: &str) -> bool {
+        self.holds(path) && self.look() && Path::new(path).is_dir()
     }
 
     /// Whether `path` is a file in a repository.
     fn file(&mut self, path: &str) -> bool {
+        if !(self.holds(path) && self.look() && Path::new(path).is_file()) {
+            return false;
+        }
         let Some((parent, _)) = path.rsplit_once('/') else {
             return false;
         };
-        if !self.folder(parent) || self.count >= MAX_LOOKS {
-            return false;
-        }
-        self.count += 1;
-        Path::new(path).is_file()
-            && *self
-                .tracked
-                .entry(parent.to_string())
-                .or_insert_with(|| top_of(parent).is_some())
+        *self
+            .tracked
+            .entry(parent.to_string())
+            .or_insert_with(|| top_of(parent).is_some())
     }
 }
 
