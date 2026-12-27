@@ -6,9 +6,8 @@
 //! python fix.py`), or is the code an interpreter is given (`python -
 //! <<'EOF'`, `node -e '…'`). Of its text, the string literals and the words
 //! with an extension that name a file are taken, from the folder the part
-//! runs in, the top of that folder's repository, the folders the same text
-//! names, and the folders a script is given as arguments (`python fix.py
-//! docs`, where the script writes `root / "plan.md"`).
+//! runs in, the top of that folder's repository, and the folders the same
+//! text names.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -192,33 +191,13 @@ fn read(path: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Code a part runs.
-struct Text<'a> {
-    code: String,
-    /// The folder the part runs in.
-    dir: &'a str,
-    /// What the script is given as arguments, which may name folders it
-    /// writes under.
-    given: Vec<String>,
-}
-
-impl<'a> Text<'a> {
-    fn new(code: String, dir: &'a str) -> Self {
-        Self {
-            code,
-            dir,
-            given: Vec::new(),
-        }
-    }
-}
-
-/// The code the parts run.
-fn texts(parts: &[Part]) -> Vec<Text<'_>> {
+/// The code the parts run, each with the folder it runs in.
+fn texts(parts: &[Part]) -> Vec<(String, &str)> {
     // What the command writes with a heredoc, by the file's full path.
     let mut heredocs: HashMap<String, String> = HashMap::new();
     // The bodies given to `cat` without a file, which may pipe on.
     let mut piped: Vec<&str> = Vec::new();
-    let mut texts: Vec<Text> = Vec::new();
+    let mut texts: Vec<(String, &str)> = Vec::new();
     for part in parts {
         if texts.len() >= MAX_TEXTS {
             break;
@@ -254,24 +233,17 @@ fn texts(parts: &[Part]) -> Vec<Text<'_>> {
             continue;
         };
         if runs.inline {
-            texts.push(Text::new(head.clone(), dir));
+            texts.push((head.clone(), dir));
         }
         if let Some(script) = &runs.script {
             let path = full(dir, script);
-            if let Some(code) = heredocs.get(&path).cloned().or_else(|| read(&path)) {
-                let given = words
-                    .iter()
-                    .skip_while(|word| *word != script)
-                    .skip(1)
-                    .filter(|word| !word.starts_with(['-', '<', '>']))
-                    .cloned()
-                    .collect();
-                texts.push(Text { code, dir, given });
+            if let Some(text) = heredocs.get(&path).cloned().or_else(|| read(&path)) {
+                texts.push((text, dir));
             }
         }
-        texts.extend(bodies.iter().map(|body| Text::new(body.text.clone(), dir)));
+        texts.extend(bodies.iter().map(|body| (body.text.clone(), dir)));
         if runs.stdin && bodies.is_empty() {
-            texts.extend(piped.drain(..).map(|body| Text::new(body.to_string(), dir)));
+            texts.extend(piped.drain(..).map(|body| (body.to_string(), dir)));
         }
     }
     texts
@@ -432,25 +404,12 @@ fn folders(
 pub(super) fn named(parts: &[Part]) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut looks = Looks::default();
-    for Text { code, dir, given } in texts(parts) {
-        let found = candidates(&code);
+    for (text, dir) in texts(parts) {
+        let found = candidates(&text);
         let dir = full(dir, ".");
         looks.share = share_of(&dir);
         let top = top_of(&dir);
-        // Ahead of the folders the code names, which have a limit of their own.
-        let mut folders: Vec<String> = given
-            .iter()
-            .map(|word| full(&dir, word))
-            .filter(|path| looks.folder(path) && top_of(path).is_some())
-            .take(MAX_FOLDERS)
-            .collect();
-        folders.extend(self::folders(
-            &dir,
-            top.as_deref(),
-            &found,
-            &code,
-            &mut looks,
-        ));
+        let folders = folders(&dir, top.as_deref(), &found, &text, &mut looks);
         for name in &found {
             if files.len() >= MAX_FOUND || looks.count >= MAX_LOOKS {
                 return files;
