@@ -278,18 +278,13 @@ fn ask_git(files: &[PathBuf]) -> Vec<Answer> {
     let answers: HashMap<&Path, Paths> = asked
         .into_iter()
         .map(|(top, rels)| {
-            let tracked = listed(top, &["ls-files", "-z", "--full-name"], &rels);
-            let changed = tracked.as_ref().and_then(|tracked| {
-                let rels: Vec<&str> = rels
-                    .iter()
-                    .copied()
-                    .filter(|rel| tracked.contains(*rel))
-                    .collect();
-                listed(
-                    top,
-                    &["diff", "--name-only", "-z", "--no-renames", "HEAD"],
-                    &rels,
-                )
+            // Side by side, so that the two take the time of one. A file git
+            // does not track is in neither answer that counts.
+            let diff = ["diff", "--name-only", "-z", "--no-renames", "HEAD"];
+            let (tracked, changed) = std::thread::scope(|scope| {
+                let changed = scope.spawn(|| listed(top, &diff, &rels));
+                let tracked = listed(top, &["ls-files", "-z", "--full-name"], &rels);
+                (tracked, changed.join().ok().flatten())
             });
             (top, (tracked, changed))
         })
@@ -725,6 +720,14 @@ mod tests {
             assert!(made.is_ok_and(|status| status.success()));
         }
         folders.push(link);
+        // A submodule, whose settings name its working tree.
+        let inner = repo_with(root.path(), "inner", &["sub dir/b.md"]);
+        let add = ["-c", "protocol.file.allow=always", "submodule", "add", "-q"];
+        run_git(repo, &[&add[..], &[&inner, "vendor"]].concat());
+        folders.push(repo.join("vendor/sub dir"));
+        // Named in another case than on the disk.
+        #[cfg(windows)]
+        folders.push(repo.join("SUB DIR"));
         for folder in folders {
             let found = home_of(&folder).unwrap();
             let top = git(&folder, &["rev-parse", "--show-toplevel"]).unwrap();

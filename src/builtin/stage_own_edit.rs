@@ -177,8 +177,113 @@ pub(crate) struct Home {
     pub(crate) store: PathBuf,
 }
 
-/// The repository `dir` is in. Both are asked of one git.
+/// What the disk says of the repository a folder is in.
+enum OnDisk {
+    In(Home),
+    /// No folder above has a `.git`.
+    None,
+    /// Something the reading here does not follow: git is asked.
+    Unsure,
+}
+
+/// Whether a repository's settings put its working tree elsewhere, or may:
+/// `core.worktree`, `core.bare`, an include. `extensions.worktreeConfig` only
+/// adds a `config.worktree` to read the same way, and a branch whose name
+/// holds `worktree` moves nothing.
+fn may_move_the_tree(config: &str) -> bool {
+    config.to_lowercase().lines().any(|line| {
+        let line = line.trim();
+        if line.starts_with("[include") {
+            return true;
+        }
+        // A key may follow its section on one line.
+        let key = match line.strip_prefix('[') {
+            Some(section) => section.rsplit_once(']').map_or("", |(_, key)| key.trim()),
+            None => line,
+        };
+        let name = key.split(['=', ' ', '\t']).next().unwrap_or(key);
+        name == "worktree" || (name == "bare" && key.ends_with("true"))
+    })
+}
+
+/// The repository `dir` is in, read from the `.git` above the folder `dir`
+/// really is (a link or a junction taken to where it leads), so that no git
+/// is started for it: each start takes a good part of the time the hook has.
+fn home_on_disk(dir: &Path) -> OnDisk {
+    let moved = [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_CEILING_DIRECTORIES",
+        "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    ];
+    if moved.iter().any(|name| std::env::var_os(name).is_some()) {
+        return OnDisk::Unsure;
+    }
+    let Ok(real) = fs::canonicalize(dir) else {
+        return OnDisk::Unsure;
+    };
+    let real = real.to_string_lossy();
+    let real = real.strip_prefix(r"\\?\").unwrap_or(&real);
+    let real = Path::new(real);
+    // A share is written otherwise than git writes it, and inside a `.git`
+    // there is no working tree.
+    if real.to_string_lossy().starts_with("UNC\\")
+        || real.components().any(|part| part.as_os_str() == ".git")
+    {
+        return OnDisk::Unsure;
+    }
+    for folder in real.ancestors() {
+        let dot = folder.join(".git");
+        let Ok(found) = fs::metadata(&dot) else {
+            continue;
+        };
+        let gitdir = if found.is_dir() {
+            dot
+        } else {
+            // A linked worktree or a submodule: the file names its folder.
+            let Some(named) = fs::read_to_string(&dot).ok().and_then(|text| {
+                let named = text.strip_prefix("gitdir: ")?;
+                Some(PathBuf::from(windows_path(named.trim_end())))
+            }) else {
+                return OnDisk::Unsure;
+            };
+            folder.join(named)
+        };
+        if !gitdir.join("HEAD").is_file() {
+            return OnDisk::Unsure;
+        }
+        // A linked worktree's settings are with the repository it is of.
+        let common = match fs::read_to_string(gitdir.join("commondir")) {
+            Ok(to) => gitdir.join(windows_path(to.trim_end())),
+            Err(_) => gitdir.clone(),
+        };
+        let Ok(config) = fs::read_to_string(common.join("config")) else {
+            return OnDisk::Unsure;
+        };
+        // The settings of this worktree alone, where the repository has them.
+        let own = fs::read_to_string(gitdir.join("config.worktree")).unwrap_or_default();
+        if may_move_the_tree(&config) || may_move_the_tree(&own) {
+            return OnDisk::Unsure;
+        }
+        let top = PathBuf::from(folder.to_string_lossy().replace('\\', "/"));
+        let store = gitdir.join("stage-own-edit");
+        return OnDisk::In(Home { top, store });
+    }
+    OnDisk::None
+}
+
+/// The repository `dir` is in.
 pub(crate) fn home_of(dir: &Path) -> Option<Home> {
+    match home_on_disk(dir) {
+        OnDisk::In(home) => Some(home),
+        OnDisk::None => None,
+        OnDisk::Unsure => home_by_git(dir),
+    }
+}
+
+/// [`home_of`], asked of one git.
+fn home_by_git(dir: &Path) -> Option<Home> {
     let said = git(
         dir,
         &[
@@ -349,4 +454,30 @@ pub fn run(input: &Input) -> Vec<Finding> {
              単独で commit しないなら、そのまま再実行すれば通る。"
         ),
     )]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_move_the_tree;
+
+    #[test]
+    fn tells_the_settings_that_move_the_tree() {
+        for config in [
+            "[core]\n\tworktree = ../x",
+            "[core] worktree = ../x",
+            "[core]\n\tbare = true",
+            "[include]\n\tpath = x",
+            "[includeIf \"gitdir:x\"]\n\tpath = y",
+        ] {
+            assert!(may_move_the_tree(config), "{config}");
+        }
+        for config in [
+            "[core]\n\tbare = false",
+            "[extensions]\n\tworktreeConfig = true",
+            "[branch \"worktree-a\"]\n\tremote = origin",
+            "[remote \"o\"]\n\turl = x/worktree",
+        ] {
+            assert!(!may_move_the_tree(config), "{config}");
+        }
+    }
 }

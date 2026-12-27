@@ -16,8 +16,10 @@
 //!   backquotes, `${P:-…}` and other forms of `${…}`, or `IFS`, leave the
 //!   whole command as written;
 //! - a value made with `$(…)`, a backslash or a quoted `~` is not known, and
-//!   one with blanks or glob characters is not filled in outside quotes,
-//!   where bash would split or expand it;
+//!   one with glob characters or other blanks than spaces is not filled in
+//!   outside quotes. One with spaces is filled in where bash splits it into
+//!   the same words: not on the right of an assignment, after `cd`, `pushd`
+//!   or `-C`, or as the target of a redirection;
 //! - text in single quotes and heredoc bodies stays as written.
 
 use std::borrow::Cow;
@@ -38,6 +40,7 @@ pub(crate) fn expand(command: &str) -> Cow<'_, str> {
         doubted: HashSet::new(),
         uses: Vec::new(),
         depth: 0,
+        whole: false,
         gave_up: false,
     };
     reading.list(None);
@@ -120,6 +123,8 @@ struct Reading<'a> {
     uses: Vec<Use>,
     /// How many subshells and substitutions are open.
     depth: usize,
+    /// Whether the word being read is one that splitting would change.
+    whole: bool,
     gave_up: bool,
 }
 
@@ -181,6 +186,8 @@ impl Reading<'_> {
         // Groups, branches and loops open in this list.
         let mut blocks = 0usize;
         let mut chain = Chain::default();
+        // Whether the next word is the target of a redirection.
+        let mut target = false;
         while !self.gave_up {
             let here = self.peek(self.pos);
             let next = self.peek(self.pos + 1);
@@ -220,6 +227,7 @@ impl Reading<'_> {
                 Some(b')') => return self.give_up(),
                 Some(b'<' | b'>' | b'&') => {
                     segment.mixed = true;
+                    target = true;
                     self.pos += 1;
                     if next == Some(b'(') {
                         self.pos += 1;
@@ -236,7 +244,13 @@ impl Reading<'_> {
                         .words
                         .iter()
                         .all(|w| w.name.is_some() || w.text == "export");
-                    let word = self.word(close, assigns);
+                    let folder = segment
+                        .words
+                        .iter()
+                        .any(|w| matches!(w.text.as_str(), "cd" | "pushd"))
+                        || segment.words.last().is_some_and(|w| w.text == "-C");
+                    let whole = std::mem::take(&mut target) || folder;
+                    let word = self.word(close, assigns, whole);
                     segment.words.push(word);
                     continue;
                 }
@@ -362,13 +376,14 @@ impl Reading<'_> {
     }
 
     /// Reads one word; `assigns` when it stands where an assignment may.
-    fn word(&mut self, close: Option<u8>, assigns: bool) -> Word {
+    fn word(&mut self, close: Option<u8>, assigns: bool, whole: bool) -> Word {
         let mut word = Word::default();
         let rest = &self.text[self.pos..];
         let name_end = rest.bytes().position(|b| !in_name(b)).unwrap_or(rest.len());
         let name = (rest.bytes().next().is_some_and(starts_name)
             && rest[name_end..].starts_with('='))
         .then(|| rest[..name_end].to_string());
+        self.whole = whole || name.is_some();
         // The value, while it is known.
         let mut value = name.as_ref().map(|_| String::new());
         if let Some(name) = &name {
@@ -532,9 +547,16 @@ impl Reading<'_> {
         let fits = if quoted {
             !known.contains(['"', '$', '`']) && !known.ends_with('\\')
         } else {
+            // Split at spaces by bash, and no part of it taken as a home.
+            let split = known.contains(' ')
+                && !self.whole
+                && !known.split(' ').any(|part| part.starts_with('~'));
             !known.is_empty()
                 && !known.ends_with('\\')
-                && !known.contains(|c: char| c.is_whitespace() || "*?[]{}()<>;&|'\"`$#".contains(c))
+                && (split || !known.contains(' '))
+                && !known.contains(|c: char| {
+                    (c.is_whitespace() && c != ' ') || "*?[]{}()<>;&|'\"`$#".contains(c)
+                })
         };
         if fits {
             self.uses.push(Use {
@@ -572,6 +594,11 @@ mod tests {
             ("P=a; x $P # P=b", "P=a; x a # P=b"),
             ("P=a; x 2>&1 | y; x $P", "P=a; x 2>&1 | y; x a"),
             ("P=a &&\nx $P", "P=a &&\nx a"),
+            // Split into the same words as bash splits it.
+            ("P='a b'; x $P", "P='a b'; x a b"),
+            ("P=\"a  b\"; x $P/c \"$P\"", "P=\"a  b\"; x a  b/c \"a  b\""),
+            ("P='a b'; M=$P; x $M", "P='a b'; M=$P; x a b"),
+            ("P='a b'; export M=$P", "P='a b'; export M=$P"),
             // A commit message given by `$(cat <<'EOF' …)`.
             (
                 "P=a; g -m \"$(cat <<'EOF'\nit's (x\nEOF\n)\" -- $P/x",
@@ -624,7 +651,15 @@ mod tests {
             "P=$1; x $P",
             "P=$Q/a; x $P",
             "P=a\\ b; x \"$P\"",
-            "P='a b'; x $P",
+            "P='a\nb'; x $P",
+            "P='a\tb'; x $P",
+            "P='a b'; cd $P",
+            "P='a b'; pushd -n $P",
+            "P='a b'; git -C $P log",
+            "P='a b'; x > $P",
+            "P='a ~/b'; x $P",
+            "P='a *'; x $P",
+            "P='a b'; IFS=:; x $P",
             "P='*.md'; x $P",
             "P='~/a'; x $P",
             "P=(a b); x $P",

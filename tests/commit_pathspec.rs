@@ -466,3 +466,33 @@ fn new_files_the_command_adds_first_are_not_taken_by_a_folder() {
     assert!(s.commit(&commit("git add tool; ")).is_empty());
     assert_eq!(s.commit(&commit("git add -f tool; ")).len(), 1);
 }
+
+/// New files named through a variable, with a tracked one, in one command.
+#[test]
+fn new_files_and_own_files_named_through_a_variable_pass() {
+    let root = tempfile::tempdir().unwrap();
+    let s = setup(root.path(), "new-with-var", &["own.py", "other.py"]);
+    std::fs::create_dir_all(s.repo.join("tests")).unwrap();
+    for file in ["own.py", "other.py"] {
+        std::fs::write(s.repo.join(file), "two\n").unwrap();
+    }
+    for file in ["a.py", "tests/b.py"] {
+        std::fs::write(s.repo.join(file), "new\n").unwrap();
+    }
+    s.mark_as_edited("own.py", "two\n");
+    let command = |set: &str, file: &str| {
+        format!("{set} && git add -N $N && git commit -q -m x -- $N {file}")
+    };
+    let both = "N=\"a.py tests/b.py\"";
+    assert!(s.commit(&command(both, "own.py")).is_empty());
+    for command in [
+        command(both, "other.py"),
+        command("N=\"a.py other.py\"", "own.py"),
+        command("(N=\"a.py tests/b.py\")", "own.py"),
+        command("if true; then N=\"a.py tests/b.py\"; fi", "own.py"),
+    ] {
+        let found = s.commit(&command);
+        assert_eq!(found.len(), 1, "{command}");
+        assert!(matches!(found[0].kind, Kind::Deny), "{command}");
+    }
+}
