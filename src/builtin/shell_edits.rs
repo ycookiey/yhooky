@@ -148,7 +148,7 @@ const READ_ONLY: &[&str] = &[
 ];
 
 /// `git` subcommands that change no file in the working tree.
-const GIT_READ_ONLY: &[&str] = &[
+pub(super) const GIT_READ_ONLY: &[&str] = &[
     "diff",
     "log",
     "status",

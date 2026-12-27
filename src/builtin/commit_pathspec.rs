@@ -27,7 +27,10 @@
 //! index, a git that fails, a folder or a glob that would take a new file
 //! after a `git add` of more than files named one by one earlier in the same
 //! command (`git add new && git commit -m x -- .`: the hook runs before the
-//! add, and whose the untracked files are is not known), and a folder to
+//! add, and whose the untracked files are is not known), a folder or a glob
+//! after another git command earlier in the same command that may change the
+//! index or the files (`git stash pop`, `git apply`, `git checkout`; any but
+//! one that only reads, `add`, `commit` and `push`), and a folder to
 //! commit from that cannot be known:
 //! named by a variable that is not filled in or by `$(…)` (`cd $R`, `git -C
 //! "$(…)"`), or reached by `cd -`, `cd` alone or `popd +1` (in PowerShell,
@@ -38,6 +41,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::git_add_own::{Tracked, added_paths, named_file, names_program, states_of, words};
+use super::shell_edits::GIT_READ_ONLY;
 use super::stage_own_edit::{Home, as_last_edited, copy_in, mark_key, own_mark, path_hash};
 use crate::input::Input;
 use crate::once;
@@ -108,6 +112,8 @@ enum Adds {
     New,
     /// New files, also ignored ones (`add -f`).
     Any,
+    /// Anything: the part may change the index or the files in other ways.
+    Unknown,
 }
 
 /// What the part `head`, run in `dir`, adds (see [`Adds`]).
@@ -116,13 +122,29 @@ fn adds(dir: &str, head: &str) -> Adds {
     let Some(git) = words.iter().position(|word| names_program(word, "git")) else {
         return Adds::Named;
     };
-    let rest = &words[git + 1..];
-    let Some(add) = rest.iter().position(|w| w == "add" || w == "stage") else {
+    let mut rest = words[git + 1..].iter().map(String::as_str);
+    let subcommand = loop {
+        match rest.next() {
+            Some("-C" | "-c") => {
+                rest.next();
+            }
+            Some(w) if w.starts_with('-') => {}
+            other => break other,
+        }
+    };
+    let Some(subcommand) = subcommand else {
         return Adds::Named;
     };
-    let options: Vec<&str> = rest[add + 1..]
-        .iter()
-        .map(String::as_str)
+    if !matches!(subcommand, "add" | "stage") {
+        // Only where git is the command: `grep git notes` runs no git.
+        let kept = matches!(subcommand, "commit" | "push") || GIT_READ_ONLY.contains(&subcommand);
+        return if git == 0 && !kept {
+            Adds::Unknown
+        } else {
+            Adds::Named
+        };
+    }
+    let options: Vec<&str> = rest
         .take_while(|w| *w != "--")
         .filter(|w| w.starts_with('-'))
         .collect();
@@ -155,6 +177,7 @@ fn adds(dir: &str, head: &str) -> Adds {
 fn nothing_new(dir: &str, specs: &[String], adds: Adds) -> bool {
     let ignored: &[&str] = match adds {
         Adds::Named => return true,
+        Adds::Unknown => return false,
         Adds::New => &["--exclude-standard"],
         Adds::Any => &[],
     };

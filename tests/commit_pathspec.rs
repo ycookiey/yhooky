@@ -431,8 +431,35 @@ fn new_files_the_command_adds_first_are_not_taken_by_a_folder() {
         assert_eq!(found.len(), 1, "{command}");
         assert!(matches!(found[0].kind, Kind::Deny), "{command}");
     }
-    // An ignored file comes in with `-f` alone.
+    // What else git may change before the commit is not seen by the hook.
     std::fs::remove_dir_all(s.repo.join("tool/runs")).unwrap();
+    for before in [
+        "git status --short; ",
+        "git diff --stat && ",
+        "git -C tool log -1; ",
+        "git remote add origin x; ",
+        "grep git tool/a.py; ",
+    ] {
+        assert!(s.commit(&commit(before)).is_empty(), "{before}");
+    }
+    for before in [
+        "git stash pop && ",
+        "git apply --index p.patch; ",
+        "git checkout other -- tool; ",
+        "git update-index --add tool/mine.py && ",
+        "git -C . merge --no-commit other; ",
+    ] {
+        let command = commit(before);
+        let found = s.commit(&command);
+        assert_eq!(found.len(), 1, "{command}");
+        assert!(matches!(found[0].kind, Kind::Deny), "{command}");
+    }
+    // A file named one by one is judged as before.
+    assert!(
+        s.commit("git stash pop; git commit -m x -- tool/b.py")
+            .is_empty()
+    );
+    // An ignored file comes in with `-f` alone.
     std::fs::remove_file(s.repo.join("tool/mine.py")).unwrap();
     write("tool/x.log", "new\n");
     write(".git/info/exclude", "*.log\n");
