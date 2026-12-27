@@ -304,7 +304,8 @@ impl Looks {
         if path.starts_with("//") && share_of(path) != self.share {
             return false;
         }
-        let Some((parent, name)) = path.rsplit_once('/') else {
+        // A folder may be named with a slash after it (`D = 'docs/'`).
+        let Some((parent, name)) = path.trim_end_matches('/').rsplit_once('/') else {
             return false;
         };
         if !self.listed.contains_key(parent) {

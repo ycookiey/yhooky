@@ -431,6 +431,7 @@ fn files_a_script_names_are_looked_at() {
         "chdir.js",
         "process.chdir(\"docs\"); fs.writeFileSync(\"plan.md\", x)\n",
     );
+    write(&out, "slash.py", "D = 'docs/'\nopen(D + 'plan.md', 'w')\n");
     let out = out.to_string_lossy().replace('\\', "/");
     let s = Session::new(&repo, "scripts");
     for (n, command) in [
@@ -440,6 +441,7 @@ fn files_a_script_names_are_looked_at() {
         format!("bash -x {out}/fix.sh"),
         format!("{out}/fix.sh"),
         format!("python {out}/dir.py"),
+        format!("python {out}/slash.py"),
         format!("S={out}; python \"$S/fix.py\""),
         "D=docs; sed-keep-eol 's/one/two/' $D/plan.md".to_string(),
         "python - <<'EOF'\nopen('docs/plan.md', 'w')\nEOF".to_string(),
