@@ -7,9 +7,11 @@
 //! the index is what will be committed.
 //!
 //! A file of the commit is stopped when another session has a record of
-//! changing it (src/changed.rs) from no earlier than the last commit of the
-//! file. Both times are compared in whole seconds, and the same second
-//! stops. The same session committing the same tree again goes through. A
+//! changing it (src/changed.rs) from after the last commit of the file.
+//! Commit times are in whole seconds, so a change in the second of the
+//! commit counts as committed with it: a command that changes a file and
+//! commits it often does both within one. The same session committing the
+//! same tree again goes through. A
 //! file no session has a record of is named and let through: by hand, or a
 //! change the records miss.
 //!
@@ -179,7 +181,7 @@ fn check(session: &str) -> Result<Found, String> {
         let committed = committed_since(&files, oldest)?;
         others = theirs
             .into_iter()
-            .filter(|(file, at)| committed.get(file).is_none_or(|last| at >= last))
+            .filter(|(file, at)| committed.get(file).is_none_or(|last| at > last))
             .map(|(file, _)| file)
             .collect();
     }
@@ -232,6 +234,22 @@ fn unchecked(why: &str, session: &str, tree: Option<&str>) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// The id of the tree being committed, when git tells it within `left`.
+/// Asked only when a stop needs it, and not at all without time left: a git
+/// left running would hold the index's lock under the commit.
+fn tree_within(left: Duration) -> Option<String> {
+    if left.is_zero() {
+        return None;
+    }
+    let (tell, told) = mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok(out) = git(&["write-tree"]) {
+            let _ = tell.send(String::from_utf8_lossy(&out).trim().to_string());
+        }
+    });
+    told.recv_timeout(left).ok()
+}
+
 /// Runs the check of one commit.
 pub fn run() -> ExitCode {
     let started = Instant::now();
@@ -244,14 +262,6 @@ pub fn run() -> ExitCode {
     }
     // A git left running when the time is up must not hold the commit.
     crate::handles::keep_from_children();
-    // The tree names what is committed. Asked at once, beside the check, so
-    // that it is known when the check does not finish.
-    let (tell_tree, tree) = mpsc::channel();
-    std::thread::spawn(move || {
-        if let Ok(out) = git(&["write-tree"]) {
-            let _ = tell_tree.send(String::from_utf8_lossy(&out).trim().to_string());
-        }
-    });
     let (tell, told) = mpsc::channel();
     let own = session.clone();
     std::thread::spawn(move || {
@@ -271,15 +281,10 @@ pub fn run() -> ExitCode {
     };
     let (others, unknown) = match found {
         Ok(Found::Skip) => return ExitCode::SUCCESS,
-        Ok(Found::Checked { others, unknown }) => {
-            // Checked after all: a later failure stops again.
-            once::forget(&once_dir(), &untold(&session));
-            (others, unknown)
-        }
+        Ok(Found::Checked { others, unknown }) => (others, unknown),
         Err(why) => {
             crate::log(&format!("commit-check: {why}"));
-            let tree = tree.recv_timeout(left()).ok();
-            return unchecked(&why, &session, tree.as_deref());
+            return unchecked(&why, &session, tree_within(left()).as_deref());
         }
     };
     if !unknown.is_empty() {
@@ -288,12 +293,22 @@ pub fn run() -> ExitCode {
             listed(&unknown)
         );
     }
+    // Checked after all: a later failure stops again.
+    let checked = || {
+        once::forget(&once_dir(), &untold(&session));
+    };
     if others.is_empty() {
+        checked();
         return ExitCode::SUCCESS;
     }
-    let Ok(tree) = tree.recv_timeout(left()) else {
-        return unchecked("git write-tree が終わらない", &session, None);
+    let Some(tree) = tree_within(left()) else {
+        let why = format!(
+            "git write-tree が終わらない。他の session が変更した file:\n{}",
+            listed(&others)
+        );
+        return unchecked(&why, &session, None);
     };
+    checked();
     let cwd = std::env::current_dir().unwrap_or_default();
     let key = format!("others\n{session}\n{}\n{tree}", cwd.display());
     if !once::first_time(&once_dir(), &key) {

@@ -374,16 +374,17 @@ fn a_change_the_other_session_committed_does_not_stop() {
     let world = World::new(&FILES);
     let (me, them) = (world.session("me"), world.session("them"));
     them.edit("theirs/a.md", "one\ntheirs\n");
-    // Commit times are in whole seconds: the same second stops.
-    std::thread::sleep(Duration::from_millis(1100));
     passes(&world, &them, "git commit -q -a -m theirs");
     me.edit("theirs/a.md", "one\ntheirs\nmine\n");
     passes(&world, &me, "git commit -q -a -m mine");
     // Changed and committed in one call: the record is written after the
-    // commit, with the time of the change.
+    // commit, with the time of the change. Commit times are in whole
+    // seconds, and a commit in the second of the change holds it.
     assert!(
-        them.bash("echo t >> r.md; sleep 1.1; git commit -q -a -m theirs")
-            .ok
+        them.bash(
+            "echo t >> r.md; GIT_COMMITTER_DATE=\"@$(stat -c %Y r.md) +0000\" git commit -q -a -m theirs"
+        )
+        .ok
     );
     me.edit("r.md", "one\nt\nmine\n");
     passes(&world, &me, "git commit -q -a -m mine");
@@ -493,7 +494,6 @@ fn paths_with_spaces_and_japanese_are_read() {
     assert_eq!(world.head(), before);
     // Committed since: the file is looked up by its own name, not as a
     // pattern.
-    std::thread::sleep(Duration::from_millis(1100));
     passes(&world, &world.session("them"), "git commit -q -a -m theirs");
     me.edit(file, "three\n");
     passes(&world, &me, "git commit -q -a -m mine");
@@ -516,7 +516,7 @@ fn a_linked_worktree_and_a_submodule_are_checked() {
     assert!(main.ok && !main.said.contains(STOPPED), "{}", main.said);
 
     world.plain(
-        "git init -q ../lib && echo one > ../lib/s.md && git -C ../lib add s.md && git -C ../lib commit -q -m s",
+        "git init -q ../lib && echo one > ../lib/s.md && git -C ../lib add s.md && GIT_COMMITTER_DATE=\"@$(($(date +%s)-3600)) +0000\" git -C ../lib commit -q -m s",
     );
     world.plain("git submodule --quiet add ../lib sub 2>&1 && git commit -q -m sub");
     world.hook_of(&world.repo.join(".git/modules/sub"), "");
