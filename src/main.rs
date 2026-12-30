@@ -2,6 +2,8 @@
 //! yhooky explain              what each rule finds for the input on stdin, as JSON lines
 //! yhooky check                read every rule file and report the rules that cannot be used,
 //!                             or whose action has no effect at their event
+//! yhooky commit-check          run by git's pre-commit hook: stop a commit that takes a
+//!                             file another session changed (src/commit_check.rs)
 //! yhooky text-lint <file>...  check files as text to be sent or published, like a linter
 //!                             in CI (src/text_lint.rs); exits 1 when anything is found,
 //!                             2 when no file is given or one cannot be read
@@ -183,6 +185,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("check") => check(),
+        Some("commit-check") => {
+            panic::set_hook(Box::new(|info| log(&format!("panic: {info}"))));
+            yhooky::commit_check::run()
+        }
         Some("text-lint") => text_lint(&args[1..]),
         Some("test") => {
             let mut failed = 0;
