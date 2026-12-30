@@ -4,6 +4,8 @@
 //!                             or whose action has no effect at their event
 //! yhooky commit-check          run by git's pre-commit hook: stop a commit that takes a
 //!                             file another session changed (src/commit_check.rs)
+//! yhooky commit-check settle   run by git's post-commit hook: end the records of the
+//!                             files the commit left as they are in the working tree
 //! yhooky text-lint <file>...  check files as text to be sent or published, like a linter
 //!                             in CI (src/text_lint.rs); exits 1 when anything is found,
 //!                             2 when no file is given or one cannot be read
@@ -78,6 +80,11 @@ fn hook() {
     // Printed only once every rule has run or the time is up, so a failure
     // cannot leave half an answer. A check still running ends with the
     // process.
+    // A call that is stopped does not run: what it was to change is not
+    // watched.
+    if found.iter().any(|f| f.kind == Kind::Deny) {
+        yhooky::release_held(&input);
+    }
     if let Some(out) = answer_for(&input, &found) {
         yhooky::outln!("{out}");
     }
@@ -187,7 +194,10 @@ fn main() -> ExitCode {
         Some("check") => check(),
         Some("commit-check") => {
             panic::set_hook(Box::new(|info| log(&format!("panic: {info}"))));
-            yhooky::commit_check::run()
+            match args.get(1).map(String::as_str) {
+                Some("settle") => yhooky::commit_check::settle(),
+                _ => yhooky::commit_check::run(),
+            }
         }
         Some("text-lint") => text_lint(&args[1..]),
         Some("test") => {

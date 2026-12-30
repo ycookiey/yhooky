@@ -81,22 +81,24 @@ impl World {
         world
     }
 
-    /// Puts the pre-commit hook into the git folder `git_dir`, with `first`
-    /// run before the check.
+    /// Puts the pre-commit and post-commit hooks into the git folder
+    /// `git_dir`, with `first` run before the check in each.
     fn hook_of(&self, git_dir: &Path, first: &str) {
         let hooks = git_dir.join("hooks");
         std::fs::create_dir_all(&hooks).unwrap();
-        let path = hooks.join("pre-commit");
         let exe = slashed(Path::new(EXE));
-        std::fs::write(
-            &path,
-            format!("#!/bin/sh\n{first}\nexec \"{exe}\" commit-check\n"),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (name, args) in [
+            ("pre-commit", "commit-check"),
+            ("post-commit", "commit-check settle"),
+        ] {
+            let path = hooks.join(name);
+            let text = format!("#!/bin/sh\n{first}\nexec \"{exe}\" {args}\n");
+            std::fs::write(&path, text).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
         }
     }
 
@@ -131,6 +133,7 @@ impl World {
             // A busy machine must not turn a test of what is stopped into
             // one of the time limit.
             .env("YHOOKY_COMMIT_CHECK_LIMIT_MS", "120000")
+            .env("YHOOKY_SETTLE_LIMIT_MS", "120000")
             .env("YHOOKY_CHANGED_STATE_DIR", dir.join("changed"))
             .env("YHOOKY_COMMIT_CHECK_STATE_DIR", dir.join("checked"))
             .env("YHOOKY_REFUSAL_NOTE_STATE_DIR", dir.join("note"));
@@ -197,6 +200,10 @@ impl Session<'_> {
     }
 
     fn hook(&self, event: &str, tool: &str, tool_input: &Value) {
+        self.hook_taking(event, tool, tool_input, 100);
+    }
+
+    fn hook_taking(&self, event: &str, tool: &str, tool_input: &Value, ms: u64) {
         use std::io::Write;
         let input = json!({
             "hook_event_name": event,
@@ -205,7 +212,7 @@ impl Session<'_> {
             "tool_use_id": format!("toolu_{}", self.name),
             "cwd": slashed(&self.world.repo),
             "tool_input": tool_input,
-            "duration_ms": 100,
+            "duration_ms": ms,
         });
         let mut command = Command::new(EXE);
         command.arg("hook").current_dir(&self.world.repo);
@@ -232,6 +239,25 @@ impl Session<'_> {
 
     fn edit(&self, file: &str, text: &str) {
         self.tool("Edit", file, text);
+    }
+
+    /// A Bash call that really runs `command` and took `ms`.
+    fn bash_taking(&self, command: &str, ms: u64) -> Done {
+        let input = json!({ "command": command });
+        self.hook("PreToolUse", "Bash", &input);
+        let done = self.run(command);
+        self.hook_taking("PostToolUse", "Bash", &input, ms);
+        done
+    }
+
+    /// A Bash call that has run `command` and not ended.
+    fn running(&self, command: &str) -> Done {
+        self.hook("PreToolUse", "Bash", &json!({ "command": command }));
+        self.run(command)
+    }
+
+    fn ended(&self, command: &str) {
+        self.hook("PostToolUse", "Bash", &json!({ "command": command }));
     }
 
     /// A Bash call that really runs `command`.
@@ -310,23 +336,401 @@ fn another_sessions_change_is_stopped_however_the_commit_is_written() {
 }
 
 #[test]
-fn a_commit_of_other_content_is_stopped_again() {
+fn the_same_files_with_the_same_content_go_through_the_second_time() {
     let world = shared();
     let me = world.session("me");
     assert!(!me.run("git commit -q -a -m x").ok);
+    // Another file of the commit changes: what was stopped is the same.
     me.edit("own/a.md", "one\nmine\nmore\n");
+    assert!(me.run("git commit -q -a -m x").ok);
+    // The stopped file holds other content: stopped again.
+    let world = shared();
+    let me = world.session("me");
+    assert!(!me.run("git commit -q -a -m x").ok);
+    world
+        .session("them")
+        .edit("theirs/a.md", "one\nforeign\nmore\n");
     let second = me.run("git commit -q -a -m x");
     assert!(
         !second.ok && second.said.contains(STOPPED),
         "{}",
         second.said
     );
-    assert!(me.run("git commit -q -a -m x").ok);
     // What passed once for a session does not pass another.
     let world = World::new(&FILES);
     world.session("them").edit("r.md", "one\nforeign\n");
     assert!(!world.session("me").run("git commit -q -a -m x").ok);
     assert!(!world.session("you").run("git commit -q -a -m x").ok);
+}
+
+/// Lines enough apart that a patch of the first line stands alone.
+fn long(first: &str, last: &str) -> String {
+    let middle: String = (0..20).map(|n| format!("{n}\n")).collect();
+    format!("{first}{middle}{last}")
+}
+
+const PATCH: &str = "--- a/r.md\n+++ b/r.md\n@@ -1,3 +1,4 @@\n+mine\n 0\n 1\n 2\n";
+
+/// `them` and `me` changed r.md, and `PATCH` is `me`'s line of it.
+fn both_in_one_file() -> World {
+    let world = World::new(&FILES);
+    world.put("r.md", &long("", ""));
+    world.plain("git commit -q -a -m long");
+    world.session("them").edit("r.md", &long("", "foreign\n"));
+    world
+        .session("me")
+        .edit("r.md", &long("mine\n", "foreign\n"));
+    world.put("../p", PATCH);
+    world
+}
+
+/// The next commit of everything by `who` is stopped for r.md.
+fn still_stopped(world: &World, who: &str) {
+    let before = world.head();
+    let done = world.session(who).run("git commit -q -a -m rest");
+    assert!(!done.ok && done.said.contains(STOPPED), "{}", done.said);
+    assert!(done.said.contains("r.md"), "{}", done.said);
+    assert_eq!(world.head(), before);
+}
+
+#[test]
+fn what_another_session_left_in_a_file_is_stopped_after_its_own_lines() {
+    // Committing only its own lines, as the stop says: stopped once more,
+    // as what is staged is other content.
+    let world = both_in_one_file();
+    let me = world.session("me");
+    assert!(!me.run("git commit -q -a -m x").ok);
+    let own = "git apply --cached ../p && git commit -q -m own";
+    let first = me.run(own);
+    assert!(!first.ok && first.said.contains(STOPPED), "{}", first.said);
+    assert!(me.run("git commit -q -m own").ok);
+    still_stopped(&world, "me");
+
+    let world = both_in_one_file();
+    let me = world.session("me");
+    let done = me.run("git apply --cached ../p && YHOOKY_OWN_LINES_ONLY=1 git commit -q -m own");
+    assert!(done.ok, "{}", done.said);
+    still_stopped(&world, "third");
+}
+
+#[test]
+fn what_another_session_left_in_a_file_is_stopped_after_an_amend_or_a_rebase() {
+    // An amend with another file.
+    let world = World::new(&FILES);
+    let me = world.session("me");
+    me.edit("r.md", "one\nmine\n");
+    passes(&world, &me, "git commit -q -a -m x");
+    world.session("them").edit("r.md", "one\nmine\nforeign\n");
+    me.edit("own/a.md", "mine\n");
+    assert!(me.run("git commit -q --amend -m better -- own/a.md").ok);
+    still_stopped(&world, "me");
+
+    // A rebase that puts the change aside and back.
+    let world = World::new(&FILES);
+    let me = world.session("me");
+    world.plain(
+        "git clone -q --bare . ../o.git && git remote add origin ../o.git && git fetch -q \
+         && git branch -q -u origin/main && git clone -q ../o.git ../k && cd ../k \
+         && echo k > k.md && git add k.md && git commit -q -m k && git push -q",
+    );
+    me.edit("r.md", "one\nmine\n");
+    passes(&world, &me, "git commit -q -a -m x");
+    world.session("them").edit("r.md", "one\nmine\nforeign\n");
+    let pulled = me.bash("git pull -q --rebase --autostash");
+    assert!(pulled.ok, "{}", pulled.said);
+    still_stopped(&world, "me");
+}
+
+/// `me` commits again after `them` changed r.md unseen, and is told the name.
+fn named_on_the_next_commit(world: &World) {
+    let done = world.session("me").run("git commit -q -a -m later");
+    assert!(done.ok, "{}", done.said);
+    assert!(
+        done.said.contains(UNKNOWN) && done.said.contains("r.md"),
+        "{}",
+        done.said
+    );
+}
+
+fn committed_by_me() -> World {
+    let world = World::new(&FILES);
+    let me = world.session("me");
+    me.edit("r.md", "one\nmine\n");
+    passes(&world, &me, "git commit -q -a -m x");
+    world
+}
+
+#[test]
+fn a_change_without_a_record_after_a_commit_is_named() {
+    let world = committed_by_me();
+    let input = json!({ "command": "echo foreign >> r.md", "run_in_background": true });
+    let them = world.session("them");
+    them.hook("PreToolUse", "Bash", &input);
+    them.run("echo foreign >> r.md");
+    them.hook("PostToolUse", "Bash", &input);
+    named_on_the_next_commit(&world);
+
+    let world = committed_by_me();
+    world
+        .session("them")
+        .bash_taking("echo foreign >> r.md", 61_000);
+    named_on_the_next_commit(&world);
+
+    let world = committed_by_me();
+    world.put("r.md", "one\nmine\nby hand\n");
+    named_on_the_next_commit(&world);
+
+    // Changed again, unseen, after the change this session has a record of.
+    let world = World::new(&FILES);
+    world.session("me").edit("r.md", "one\nmine\n");
+    world.put("r.md", "one\nmine\nby hand\n");
+    let done = world.session("me").run("git commit -q -a -m x");
+    assert!(
+        done.ok && done.said.contains("記録の後に") && done.said.contains("r.md"),
+        "{}",
+        done.said
+    );
+
+    // Put aside by its session, committed over, brought back.
+    let world = World::new(&FILES);
+    world.put("r.md", &long("", ""));
+    world.plain("git commit -q -a -m long");
+    let them = world.session("them");
+    them.edit("r.md", &long("", "foreign\n"));
+    them.bash("git stash -q");
+    let me = world.session("me");
+    me.edit("r.md", &long("mine\n", ""));
+    // Their record outlives the stash: stopped once.
+    stops_once(&world, &me, "git commit -q -a -m x", "r.md");
+    them.bash("git stash pop -q");
+    named_on_the_next_commit(&world);
+}
+
+#[test]
+fn what_a_running_call_of_another_session_wrote_is_stopped() {
+    let world = committed_by_me();
+    let them = world.session("them");
+    them.running("echo foreign >> r.md");
+    stops_once(
+        &world,
+        &world.session("me"),
+        "git commit -q -a -m y",
+        "r.md",
+    );
+
+    // The call writes only after the file was committed.
+    for change in ["rm r.md", "cp -p ../old.md r.md"] {
+        let world = World::new(&FILES);
+        world.put("../old.md", "foreign\n");
+        let (me, them) = (world.session("me"), world.session("them"));
+        me.edit("r.md", "mine\n");
+        them.hook("PreToolUse", "Bash", &json!({ "command": change }));
+        passes(&world, &me, "git commit -q -a -m x");
+        them.run(change);
+        them.ended(change);
+        stops_once(&world, &me, "git commit -q -a -m y", "r.md");
+    }
+
+    // One call commits the file, then changes it again.
+    let world = World::new(&FILES);
+    let them = world.session("them");
+    assert!(
+        them.bash("echo t >> r.md; git commit -q -m t -- r.md; rm r.md")
+            .ok
+    );
+    stops_once(
+        &world,
+        &world.session("me"),
+        "git commit -q -a -m y",
+        "r.md",
+    );
+}
+
+/// An edit that fails or is refused ends without PostToolUse: what was kept
+/// before it must not speak for the session, or against the others.
+#[test]
+fn an_edit_whose_end_was_not_seen_decides_nothing() {
+    let edit = |world: &World| json!({ "file_path": world.repo.join("r.md").to_string_lossy() });
+
+    let world = committed_by_me();
+    let input = edit(&world);
+    world.session("me").hook("PreToolUse", "Edit", &input);
+    world.put("r.md", "one\nmine\nby hand\n");
+    named_on_the_next_commit(&world);
+
+    let world = committed_by_me();
+    let input = edit(&world);
+    world.session("them").hook("PreToolUse", "Edit", &input);
+    let me = world.session("me");
+    me.edit("r.md", "one\nmine\nmore\n");
+    passes(&world, &me, "git commit -q -a -m y");
+}
+
+#[test]
+fn a_sessions_own_work_stays_quiet() {
+    let world = World::new(&["a.md", "b.md"]);
+    let me = world.session("me");
+    world.put("../fix.sh", "echo two >> a.md\n");
+    assert!(me.bash("bash ../fix.sh && git commit -q -a -m one").ok);
+    me.edit("a.md", "1\n");
+    passes(&world, &me, "git commit -q -a -m two");
+    me.edit("a.md", "2\n");
+    passes(&world, &me, "git commit -q -a -m three");
+    // A formatter that is given the file.
+    me.edit("a.md", "three\n");
+    world.put("../fmt.sh", "sed -i s/three/THREE/ \"$1\"\n");
+    assert!(me.bash("bash ../fmt.sh a.md").ok);
+    passes(&world, &me, "git commit -q -a -m four");
+    // Another session changes a file and puts it back.
+    let them = world.session("them");
+    let was = std::fs::read_to_string(world.repo.join("a.md")).unwrap();
+    them.edit("a.md", "for a while\n");
+    them.edit("a.md", &was);
+    me.edit("a.md", "mine\n");
+    passes(&world, &me, "git commit -q -a -m five");
+    them.tool("Write", "new.md", "n\n");
+    assert!(them.bash("rm new.md").ok);
+    me.tool("Write", "new.md", "mine\n");
+    passes(&world, &me, "git add new.md && git commit -q -m six");
+}
+
+#[test]
+fn what_was_committed_whole_is_nobodys_change_any_more() {
+    for committer in ["them", ""] {
+        let world = World::new(&FILES);
+        world.session("them").edit("r.md", "one\ntheirs\n");
+        let done = world.session(committer).run("git commit -q -a -m theirs");
+        assert!(done.ok, "{}", done.said);
+        let me = world.session("me");
+        me.edit("r.md", "one\ntheirs\nmine\n");
+        passes(&world, &me, "git commit -q -a -m mine");
+    }
+}
+
+#[test]
+fn every_way_a_command_makes_a_file_is_recorded() {
+    for (change, file) in [
+        ("mkdir -p new/d && echo n > new/d/f.md", "new/d/f.md"),
+        ("mkdir -p new && cat > new/f.md <<'E'\nn\nE", "new/f.md"),
+        ("cp -t theirs ../q.md", "theirs/q.md"),
+        ("dd if=../q.md of=r.md 2>/dev/null", "r.md"),
+        ("sed -i s/one/two/ {r,clean/c}.md", "clean/c.md"),
+        ("cp -r ../x theirs/", "theirs/x/d/f.md"),
+        ("cp -r ../x copy", "copy/d/f.md"),
+        ("cp -r ../x/. theirs", "theirs/d/f.md"),
+        ("mv theirs moved", "moved/a.md"),
+    ] {
+        let world = World::new(&FILES);
+        world.put("../q.md", "q\n");
+        world.put("../x/d/f.md", "f\n");
+        let them = world.session("them");
+        let done = them.bash(change);
+        assert!(done.ok, "{change}: {}", done.said);
+        stops_once(
+            &world,
+            &world.session("me"),
+            "git add -A && git commit -q -m x",
+            file,
+        );
+    }
+    // A notebook.
+    let world = World::new(&["n.ipynb"]);
+    let them = world.session("them");
+    let input = json!({ "notebook_path": world.repo.join("n.ipynb").to_string_lossy() });
+    them.hook("PreToolUse", "NotebookEdit", &input);
+    world.put("n.ipynb", "two\n");
+    them.hook("PostToolUse", "NotebookEdit", &input);
+    stops_once(
+        &world,
+        &world.session("me"),
+        "git commit -q -a -m x",
+        "n.ipynb",
+    );
+}
+
+#[test]
+fn a_failed_call_is_recorded() {
+    let world = World::new(&FILES);
+    let them = world.session("them");
+    let input = json!({ "command": "echo foreign >> r.md; false" });
+    them.hook("PreToolUse", "Bash", &input);
+    them.run("echo foreign >> r.md; false");
+    them.hook("PostToolUseFailure", "Bash", &input);
+    stops_once(
+        &world,
+        &world.session("me"),
+        "git commit -q -a -m x",
+        "r.md",
+    );
+}
+
+#[test]
+fn a_link_to_a_file_is_recorded_as_the_file() {
+    let world = World::new(&FILES);
+    let link = world.dir.path().join("link.md");
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(world.repo.join("r.md"), &link);
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(world.repo.join("r.md"), &link);
+    // Making a link needs a right that not every Windows account has.
+    if made.is_err() {
+        return;
+    }
+    let them = world.session("them");
+    let input = json!({ "file_path": link.to_string_lossy() });
+    them.hook("PreToolUse", "Edit", &input);
+    world.put("r.md", "foreign\n");
+    them.hook("PostToolUse", "Edit", &input);
+    stops_once(
+        &world,
+        &world.session("me"),
+        "git commit -q -a -m x",
+        "r.md",
+    );
+}
+
+#[test]
+fn without_the_post_commit_hook_a_file_does_not_stop_for_ever() {
+    let world = World::new(&FILES);
+    std::fs::remove_file(world.repo.join(".git/hooks/post-commit")).unwrap();
+    world.session("them").edit("r.md", "one\ntheirs\n");
+    stops_once(
+        &world,
+        &world.session("me"),
+        "git commit -q -a -m x",
+        "r.md",
+    );
+    world.session("me").edit("r.md", "one\ntheirs\nmine\n");
+    stops_once(
+        &world,
+        &world.session("me"),
+        "git commit -q -a -m y",
+        "r.md",
+    );
+}
+
+#[test]
+fn names_are_shown_also_when_nothing_can_be_kept() {
+    let world = shared();
+    std::fs::write(world.dir.path().join("checked"), "a file, no folder").unwrap();
+    let done = world.session("me").run("git commit -q -a -m x");
+    assert!(done.said.contains("theirs/a.md"), "{}", done.said);
+}
+
+#[test]
+fn a_reader_that_goes_away_does_not_fail_the_commit() {
+    let world = World::new(&FILES);
+    for reader in ["2>&1 | true", "2>&-", "2>&1 | head -c 1 >/dev/null"] {
+        world.put("r.md", &format!("{reader}\n"));
+        world.put("clean/c.md", &format!("{reader}\n"));
+        let before = world.head();
+        let done = world.session("me").run(&format!(
+            // `-q`: git itself dies writing its summary to a reader gone.
+            "git commit -q -a -m x {reader}; exit ${{PIPESTATUS[0]}}"
+        ));
+        assert!(done.ok, "{reader}: {}", done.said);
+        assert_ne!(world.head(), before, "{reader}");
+    }
 }
 
 #[test]
@@ -443,6 +847,8 @@ fn does_nothing_for_the_user_own_lines_and_merges() {
         &world.session("me"),
         "YHOOKY_OWN_LINES_ONLY=1 git commit -q -a -m x",
     );
+    // While a merge is committed, what came from the other side is not
+    // looked at, and what differs from both is.
     for (start, head) in [
         ("git merge -q --no-ff --no-commit side", "MERGE_HEAD"),
         (
@@ -456,8 +862,16 @@ fn does_nothing_for_the_user_own_lines_and_merges() {
         );
         world.plain(start);
         assert!(world.repo.join(".git").join(head).exists(), "{start}");
-        world.session("them").edit("theirs/a.md", "one\nforeign\n");
         passes(&world, &world.session("me"), "git commit -q -a -m x");
+        world.plain("git reset -q --hard HEAD~1");
+        world.plain(start);
+        world.session("them").edit("theirs/a.md", "one\nforeign\n");
+        stops_once(
+            &world,
+            &world.session("me"),
+            "git commit -q -a -m x",
+            "theirs/a.md",
+        );
     }
 }
 
@@ -605,6 +1019,7 @@ fn a_slow_or_failing_git_stops_once_and_says_why() {
 fn a_hook_in_gits_settings_is_run_by_a_new_git() {
     let world = shared();
     std::fs::remove_file(world.repo.join(".git/hooks/pre-commit")).unwrap();
+    std::fs::remove_file(world.repo.join(".git/hooks/post-commit")).unwrap();
     let version = world.plain("git --version");
     let mut numbers = version
         .split(|c: char| !c.is_ascii_digit())
@@ -614,12 +1029,133 @@ fn a_hook_in_gits_settings_is_run_by_a_new_git() {
     }
     let exe = slashed(Path::new(EXE));
     world.plain(&format!(
-        "git config hook.yhooky.command '\"{exe}\" commit-check' && git config hook.yhooky.event pre-commit"
+        "git config hook.check.command '\"{exe}\" commit-check' && git config hook.check.event pre-commit \
+         && git config hook.settle.command '\"{exe}\" commit-check settle' && git config hook.settle.event post-commit"
     ));
-    stops_once(
-        &world,
-        &world.session("me"),
-        "git commit -q -a -m x",
-        "theirs/a.md",
+    let me = world.session("me");
+    stops_once(&world, &me, "git commit -q -a -m x", "theirs/a.md");
+    me.edit("theirs/a.md", "mine after\n");
+    passes(&world, &me, "git commit -q -a -m y");
+}
+
+/// A git that waits for `SLOW_GIT_MS` before it runs `REAL_GIT`, when its
+/// arguments hold `SLOW_GIT_ON`.
+fn slow_git(folder: &Path) {
+    let source = folder.join("git.rs");
+    std::fs::write(
+        &source,
+        r#"fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let env = |name| std::env::var(name).unwrap_or_default();
+    if args.iter().any(|a| *a == env("SLOW_GIT_ON")) {
+        std::fs::write(env("SLOW_GIT_MARK"), "run").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(env("SLOW_GIT_MS").parse().unwrap()));
+    }
+    let done = std::process::Command::new(env("REAL_GIT")).args(&args).status().unwrap();
+    std::process::exit(done.code().unwrap_or(1));
+}
+"#,
+    )
+    .unwrap();
+    let made = Command::new("rustc")
+        .arg("-o")
+        .arg(folder.join(format!("git{}", std::env::consts::EXE_SUFFIX)))
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(made.success());
+}
+
+fn locks(folder: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap().filter_map(Result::ok) {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(locks(&path));
+        } else if path.extension().is_some_and(|e| e == "lock") {
+            found.push(path);
+        }
+    }
+    found
+}
+
+#[test]
+fn a_check_out_of_time_leaves_nothing_locked_and_after_a_commit_never_waits() {
+    let world = shared();
+    let fake = world.dir.path().join("slow");
+    std::fs::create_dir_all(&fake).unwrap();
+    slow_git(&fake);
+    let cd = slashed(&fake);
+    world.hook_of(
+        &world.repo.join(".git"),
+        &format!(
+            "if [ -n \"$SLOW_GIT_ON\" ]; then export REAL_GIT=\"$(cygpath -m \"$(command -v git)\" 2>/dev/null || command -v git)\"; PATH=\"$(cd '{cd}' && pwd):$PATH\"; fi"
+        ),
     );
+    let mark = fake.join("run");
+    let mark_text = slashed(&mark);
+    // Before the commit: the diff of the check, for each way of committing.
+    for command in [
+        "git commit -q -a -m x",
+        "git commit -q -m x -- r.md theirs",
+        "git add -A; git commit -q -m x",
+    ] {
+        let env = [
+            ("CLAUDE_CODE_SESSION_ID", "me"),
+            ("SLOW_GIT_ON", "diff-index"),
+            ("SLOW_GIT_MS", "6000"),
+            ("SLOW_GIT_MARK", mark_text.as_str()),
+            ("YHOOKY_COMMIT_CHECK_LIMIT_MS", "1000"),
+        ];
+        world.put("r.md", &format!("{command}\n"));
+        let done = world.run_in(&world.repo, command, &env);
+        assert!(mark.exists(), "{}", done.said);
+        assert!(!done.ok, "{}", done.said);
+        std::thread::sleep(Duration::from_secs(7));
+        assert_eq!(
+            locks(&world.repo.join(".git")),
+            Vec::<PathBuf>::new(),
+            "{command}"
+        );
+        world.plain("git add r.md");
+        // The next attempt goes through, however slow git still is.
+        assert!(world.run_in(&world.repo, command, &env).ok, "{command}");
+    }
+    // After the commit: two seconds at the most.
+    std::fs::remove_file(&mark).unwrap();
+    world.put("r.md", "after\n");
+    let env = [
+        ("YHOOKY_SETTLE_LIMIT_MS", "2000"),
+        ("SLOW_GIT_ON", "diff-tree"),
+        ("SLOW_GIT_MS", "20000"),
+        ("SLOW_GIT_MARK", mark_text.as_str()),
+    ];
+    let started = std::time::Instant::now();
+    let done = world.run_in(&world.repo, "git commit -q -a -m x", &env);
+    assert!(done.ok && mark.exists(), "{}", done.said);
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+/// The same with git alone, with the time running out at different points.
+#[test]
+fn the_real_git_leaves_nothing_locked() {
+    let world = shared();
+    for ms in ["1", "20", "40", "60", "80", "120"] {
+        world.put("r.md", &format!("{ms}\n"));
+        let env = [
+            ("CLAUDE_CODE_SESSION_ID", "me"),
+            ("YHOOKY_COMMIT_CHECK_LIMIT_MS", ms),
+        ];
+        world.run_in(&world.repo, "git commit -q -a -m x", &env);
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            locks(&world.repo.join(".git")),
+            Vec::<PathBuf>::new(),
+            "{ms}"
+        );
+    }
 }

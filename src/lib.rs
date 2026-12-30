@@ -38,6 +38,21 @@ use input::Input;
 use output::Finding;
 use rules::Rules;
 
+/// Forgets what was kept of the files a call was to change (src/changed.rs),
+/// for a call that will not run.
+pub fn release_held(input: &input::Input) {
+    if input.event() != "PreToolUse" {
+        return;
+    }
+    if let (Some(session), Some(call)) = (
+        changed::session_name(&input.text("session_id")),
+        changed::session_name(&input.text("tool_use_id")),
+    ) {
+        changed::release(changed::Held::Bash, &session, &call);
+        changed::release(changed::Held::Edit, &session, &call);
+    }
+}
+
 /// Like `println!`, but ignores write errors instead of panicking: a reader
 /// that stops early (`yhooky notices | head`) closes the pipe, and that is
 /// not an error to report. Other write errors are ignored too.

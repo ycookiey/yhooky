@@ -95,10 +95,7 @@ struct Seen {
 struct Before {
     /// When the call was about to start, in seconds.
     at: u64,
-    /// The same, to the moment.
-    since: SystemTime,
     files: Vec<Seen>,
-    watched: Vec<Watched>,
 }
 
 fn now() -> u64 {
@@ -239,8 +236,44 @@ fn operand(word: &str) -> &str {
     }
 }
 
-/// `word` as a path, when it names nothing now and its folder is there: a
-/// redirect or a command may make a file of it.
+/// How many words one word with braces gives.
+const MAX_BRACED: usize = 32;
+
+/// `word` with `{a,b}` in it taken apart, as bash does.
+fn braces(word: &str, out: &mut Vec<String>) {
+    let open = word.find('{');
+    let close = open.and_then(|open| word[open..].find('}').map(|at| open + at));
+    let parts = open
+        .zip(close)
+        .filter(|(open, close)| word[*open..*close].contains(','));
+    match parts {
+        Some((open, close)) if !word[..open].ends_with('$') => {
+            for part in word[open + 1..close].split(',') {
+                if out.len() >= MAX_BRACED {
+                    return;
+                }
+                braces(
+                    &format!("{}{part}{}", &word[..open], &word[close + 1..]),
+                    out,
+                );
+            }
+        }
+        _ => out.push(word.to_string()),
+    }
+}
+
+fn expanded(words: Vec<String>) -> Vec<String> {
+    let mut all = Vec::new();
+    for word in words {
+        let mut out = Vec::new();
+        braces(&word, &mut out);
+        all.extend(out);
+    }
+    all
+}
+
+/// `word` as a path, when it names nothing now: a redirect or a command may
+/// make a file of it, also in a folder it makes first.
 fn may_be_made(dir: &str, word: &str) -> Option<PathBuf> {
     if word.is_empty()
         || word.len() > 260
@@ -255,30 +288,108 @@ fn may_be_made(dir: &str, word: &str) -> Option<PathBuf> {
         return None;
     }
     let full = PathBuf::from(full);
-    (!full.exists() && full.parent()?.is_dir()).then_some(full)
+    (!full.exists()).then_some(full)
 }
 
-/// The files `cp` or `mv` (also `git mv`) puts into a folder it is given.
-fn copied_into(dir: &str, words: &[String]) -> Vec<PathBuf> {
-    let skip = match words {
-        [git, mv, ..] if git == "git" && mv == "mv" => 2,
-        [name, ..] if name == "cp" || name == "mv" => 1,
+/// `path` from `dir`, when it is not on another machine.
+fn local(dir: &str, path: &str) -> Option<PathBuf> {
+    let full = windows_path(&resolve(dir, path).replace('\\', "/"));
+    (!full.starts_with("//")).then(|| PathBuf::from(full))
+}
+
+/// The files under `dir`, by their paths from it, at most `MAX_ABSENT`.
+fn under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut folders = vec![PathBuf::new()];
+    while let Some(folder) = folders.pop() {
+        for entry in fs::read_dir(dir.join(&folder))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+        {
+            let path = folder.join(entry.file_name());
+            match entry.file_type() {
+                Ok(kind) if kind.is_dir() && entry.file_name() != ".git" => folders.push(path),
+                Ok(kind) if !kind.is_dir() => found.push(path),
+                _ => {}
+            }
+            if found.len() + folders.len() >= MAX_ABSENT {
+                return found;
+            }
+        }
+    }
+    found
+}
+
+/// The files `cp`, `mv` (also `git mv`) or `dd` may write or remove that its
+/// words do not name one by one: into a folder it is given, and of a folder
+/// it copies or moves.
+fn written_into(dir: &str, words: &[String]) -> Vec<PathBuf> {
+    let (skip, moves) = match words {
+        [git, mv, ..] if git == "git" && mv == "mv" => (2, true),
+        [name, ..] if name == "mv" => (1, true),
+        [name, ..] if name == "cp" => (1, false),
+        [name, ..] if name == "dd" => {
+            return words
+                .iter()
+                .filter_map(|word| local(dir, word.strip_prefix("of=")?))
+                .collect();
+        }
         _ => return Vec::new(),
     };
-    let paths: Vec<&String> = words[skip..]
-        .iter()
-        .filter(|word| !word.starts_with(['-', '<', '>']) && !word.starts_with("2>"))
-        .collect();
-    let Some((to, from)) = paths.split_last() else {
+    let mut target = None;
+    let mut paths = Vec::new();
+    let mut rest = words[skip..].iter().map(String::as_str);
+    while let Some(word) = rest.next() {
+        if word == "-t" {
+            target = rest.next();
+        } else if let Some(named) = word.strip_prefix("--target-directory=") {
+            target = Some(named);
+        } else if !word.starts_with(['-', '<', '>']) && !word.starts_with("2>") {
+            paths.push(word);
+        }
+    }
+    // Without `-t`, the last path is where they go.
+    let Some(to) = target.or_else(|| paths.pop()) else {
         return Vec::new();
     };
-    let to = PathBuf::from(windows_path(&resolve(dir, to).replace('\\', "/")));
-    if to.to_string_lossy().starts_with("//") || !to.is_dir() {
+    let Some(to) = local(dir, to) else {
         return Vec::new();
+    };
+    let folder = to.is_dir();
+    let mut into = Vec::new();
+    for word in paths {
+        let Some(from) = local(dir, word) else {
+            continue;
+        };
+        // Where `from` goes: into a folder under its own name, else to the
+        // name given. `from/.` names what is in it, not the folder.
+        let at = match from.file_name() {
+            Some(name) if folder && !word.ends_with("/.") => to.join(name),
+            _ => to.clone(),
+        };
+        if from.is_dir() {
+            for file in under(&from) {
+                into.push(at.join(&file));
+                if moves {
+                    into.push(from.join(&file));
+                }
+            }
+        } else if folder {
+            into.push(at);
+        }
     }
-    from.iter()
-        .filter_map(|from| Some(to.join(Path::new(from.as_str()).file_name()?)))
-        .collect()
+    into.truncate(MAX_ABSENT);
+    into
+}
+
+/// The session and the call's id, as the records name them; None without
+/// either.
+fn call(input: &Input) -> Option<(String, String)> {
+    Some((
+        changed::session_name(&input.text("session_id"))?,
+        changed::session_name(&input.text("tool_use_id"))?,
+    ))
 }
 
 /// Removes what was kept for a call more than a day ago: a call whose end
@@ -317,7 +428,6 @@ pub(super) fn before(input: &Input) {
     forget_old(record.parent());
     let command = vars::expand(&command);
     let parts = runs_with_dirs(&command, &input.cwd(), Dialect::Bash);
-    let since = SystemTime::now();
     let mut files: Vec<PathBuf> = Vec::new();
     // Named and not there: the command may make them.
     let mut absent: Vec<PathBuf> = Vec::new();
@@ -327,7 +437,7 @@ pub(super) fn before(input: &Input) {
             continue;
         }
         writes = true;
-        let words = words(&part.run.text);
+        let words = expanded(words(&part.run.text));
         for word in &words {
             let word = operand(word);
             if let Some(file) = named_file(&part.dir, word) {
@@ -341,7 +451,7 @@ pub(super) fn before(input: &Input) {
                 absent.push(path);
             }
         }
-        for path in copied_into(&part.dir, &words) {
+        for path in written_into(&part.dir, &words) {
             if absent.len() < MAX_ABSENT && !absent.contains(&path) {
                 absent.push(path);
             }
@@ -362,14 +472,22 @@ pub(super) fn before(input: &Input) {
     }
     let mut keys = Keys::default();
     let mut listed = HashSet::new();
+    // In the order they were found, so that what may be read goes to the
+    // files the command names first.
+    let mut left = changed::MAX_READ;
     let watched: Vec<Watched> = files
         .iter()
         .chain(&absent)
         .filter(|file| listed.insert((*file).clone()))
-        .filter_map(|file| Watched::new(&mut keys, file))
+        .flat_map(|file| Watched::of(&mut keys, file, &mut left))
         .collect();
+    if let Some((session, id)) = call(input)
+        && !watched.is_empty()
+    {
+        changed::hold(changed::Held::Bash, &session, &id, &watched);
+    }
     let files = marked;
-    if files.is_empty() && watched.is_empty() {
+    if files.is_empty() {
         return;
     }
     let mut seen = Vec::new();
@@ -407,14 +525,12 @@ pub(super) fn before(input: &Input) {
             break;
         }
     }
-    if seen.is_empty() && watched.is_empty() {
+    if seen.is_empty() {
         return;
     }
     let before = Before {
         at: now(),
-        since,
         files: seen,
-        watched,
     };
     if let (Some(parent), Ok(text)) = (record.parent(), serde_json::to_string(&before))
         && fs::create_dir_all(parent).is_ok()
@@ -429,6 +545,15 @@ pub(super) fn before(input: &Input) {
 /// it failed is this session's change as much as what a command that went
 /// on to succeed changed.
 pub(super) fn after(input: &Input) {
+    // `duration_ms` leaves out the time of a permission prompt, which the
+    // time between the two hooks does not.
+    let took = input.get("duration_ms").and_then(Value::as_u64);
+    if let Some((session, id)) = call(input)
+        && let Some(watched) = changed::release(changed::Held::Bash, &session, &id)
+        && took.is_none_or(|ms| ms <= LONG_SECS * 1000)
+    {
+        changed::record_changes(&session, &watched);
+    }
     let Some(record) = kept(input) else {
         return;
     };
@@ -439,19 +564,12 @@ pub(super) fn after(input: &Input) {
     let Ok(before) = serde_json::from_str::<Before>(&text) else {
         return;
     };
-    // `duration_ms` leaves out the time of a permission prompt, which the
-    // time between the two hooks does not.
-    let long = match input.get("duration_ms").and_then(Value::as_u64) {
+    let long = match took {
         Some(ms) => ms > LONG_SECS * 1000,
         None => now().saturating_sub(before.at) > LONG_SECS,
     };
     if long {
         return;
-    }
-    if let Some(session) = changed::session_name(&input.text("session_id")) {
-        for watched in &before.watched {
-            watched.record_change(&session, Some(before.since));
-        }
     }
     for seen in before.files {
         let file = Path::new(&seen.file);

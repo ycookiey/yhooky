@@ -344,74 +344,54 @@ fn edited_file(input: &Input) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-/// Where what an Edit, Write or MultiEdit found before it is kept, by the
-/// call's id; None without an id or a session.
-fn edit_record(input: &Input) -> Option<PathBuf> {
-    let id = changed::session_name(&input.text("tool_use_id"))?;
-    let session = changed::session_name(&input.text("session_id"))?;
-    Some(changed::root().join(".before").join(session).join(id))
+/// The session and the call's id, as the records name them.
+fn call(input: &Input) -> Option<(String, String)> {
+    Some((
+        changed::session_name(&input.text("session_id"))?,
+        changed::session_name(&input.text("tool_use_id")).unwrap_or_default(),
+    ))
 }
 
-/// The path an Edit, Write or MultiEdit names, whether there is a file or
-/// not.
+/// The path an edit tool names, whether there is a file or not.
 fn named_path(input: &Input) -> Option<PathBuf> {
-    let path = input.text("tool_input.file_path");
-    (!path.is_empty()).then(|| PathBuf::from(windows_path(&path.replace('\\', "/"))))
+    let path = ["tool_input.file_path", "tool_input.notebook_path"]
+        .iter()
+        .map(|field| input.text(field))
+        .find(|path| !path.is_empty())?;
+    Some(PathBuf::from(windows_path(&path.replace('\\', "/"))))
 }
 
-/// Before an Edit, Write or MultiEdit: what the file was, for the record of
-/// the change (src/changed.rs).
+/// Before an edit tool: what the file was, for the record of the change
+/// (src/changed.rs).
 fn watch_edit(input: &Input) {
-    let (Some(record), Some(path)) = (edit_record(input), named_path(input)) else {
+    let (Some((session, id)), Some(path)) = (call(input), named_path(input)) else {
         return;
     };
-    let Some(watched) = changed::Watched::new(&mut changed::Keys::default(), &path) else {
+    if id.is_empty() {
         return;
-    };
-    let before = EditBefore {
-        at: std::time::SystemTime::now(),
-        watched,
-    };
-    if let (Some(parent), Ok(text)) = (record.parent(), serde_json::to_string(&before))
-        && fs::create_dir_all(parent).is_ok()
-    {
-        let _ = fs::write(&record, text);
+    }
+    let mut keys = changed::Keys::default();
+    let watched = changed::Watched::of(&mut keys, &path, &mut changed::MAX_READ.clone());
+    if !watched.is_empty() {
+        changed::hold(changed::Held::Edit, &session, &id, &watched);
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct EditBefore {
-    at: std::time::SystemTime,
-    watched: changed::Watched,
-}
-
-/// After an Edit, Write or MultiEdit: records that the session changed the
-/// file, unless it holds what it held before. Without what was kept before
-/// (no hook ran then), the call that succeeded counts as a change.
+/// After an edit tool: records that the session changed the file, unless it
+/// holds what it held before. Without what was kept before (no hook ran
+/// then), the call that succeeded counts as a change.
 fn record_change(input: &Input) {
-    let (Some(session), Some(path)) = (
-        changed::session_name(&input.text("session_id")),
-        named_path(input),
-    ) else {
+    let (Some((session, id)), Some(path)) = (call(input), named_path(input)) else {
         return;
     };
-    let kept = edit_record(input).and_then(|record| {
-        let text = fs::read_to_string(&record).ok()?;
-        let _ = fs::remove_file(&record);
-        serde_json::from_str::<EditBefore>(&text).ok()
-    });
-    match kept {
-        Some(before) => before.watched.record_change(&session, Some(before.at)),
+    match changed::release(changed::Held::Edit, &session, &id) {
+        Some(watched) => changed::record_changes(&session, &watched),
         None => {
-            if let Some(key) = changed::Keys::default().of(&path) {
-                let file = path.to_string_lossy().into_owned();
-                let watched = changed::Watched {
-                    file,
-                    key,
-                    content: None,
-                };
-                watched.record_change(&session, None);
-            }
+            // A link is recorded as the file it leads to.
+            let path = changed::real(&path)
+                .filter(|_| path.is_symlink())
+                .unwrap_or(path);
+            changed::record_unseen(&session, &path);
         }
     }
 }
@@ -450,10 +430,22 @@ fn record_edit(input: &Input) {
 
 pub fn run(input: &Input) -> Vec<Finding> {
     let tool = input.tool();
+    let edits = matches!(
+        tool.as_str(),
+        "Edit" | "Write" | "MultiEdit" | "NotebookEdit"
+    );
     match input.event().as_str() {
-        "PostToolUse" if matches!(tool.as_str(), "Edit" | "Write" | "MultiEdit") => {
+        "PostToolUse" if edits => {
             record_change(input);
-            record_edit(input);
+            if tool != "NotebookEdit" {
+                record_edit(input);
+            }
+            return Vec::new();
+        }
+        "PostToolUseFailure" if edits => {
+            if let Some((session, id)) = call(input) {
+                changed::release(changed::Held::Edit, &session, &id);
+            }
             return Vec::new();
         }
         "PreToolUse" if tool == "Bash" => {
@@ -465,7 +457,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
             return Vec::new();
         }
         "PreToolUse" if tool == "Edit" || tool == "Write" => watch_edit(input),
-        "PreToolUse" if tool == "MultiEdit" => {
+        "PreToolUse" if edits => {
             watch_edit(input);
             return Vec::new();
         }

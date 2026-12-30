@@ -1,60 +1,92 @@
 //! `yhooky commit-check`, run by git's pre-commit hook: stops a commit that
-//! takes a file another session changed and has not committed.
+//! takes a file another session changed and has not committed. And `yhooky
+//! commit-check settle`, run by git's post-commit hook: ends the records of
+//! the files the commit left as they are in the working tree.
 //!
 //! Sessions that share a working tree can put each other's lines into a
 //! commit (`git commit -a`, `git add <folder>`, `git commit -- <path>`). A
 //! command's text does not say for sure what it commits; inside pre-commit,
 //! the index is what will be committed.
 //!
-//! A file of the commit is stopped when another session has a record of
-//! changing it (src/changed.rs) from after the last commit of the file.
-//! Commit times are in whole seconds, so a change in the second of the
-//! commit counts as committed with it: a command that changes a file and
-//! commits it often does both within one. The same session committing the
-//! same tree again goes through. A
-//! file no session has a record of is named and let through: by hand, or a
-//! change the records miss.
+//! Whether a change is still uncommitted is told by content, not by time: a
+//! record of a change (src/changed.rs) stands until the file in the working
+//! tree is the same as in HEAD, however many commits take a part of it. A
+//! file of the commit is stopped when another session has such a record of
+//! it, or has a running call that found it holding something else than it
+//! holds now. The same session committing the same change to the stopped
+//! files again (the same content, on the same content in HEAD) goes through. A file no session has a record of, or
+//! that changed after this session's record, is named and let through: by
+//! hand, or a change the records miss.
 //!
-//! Does nothing without `CLAUDE_CODE_SESSION_ID` (a commit of the user's
-//! own), with `YHOOKY_OWN_LINES_ONLY=1` (set by what commits a session's own
-//! lines alone) and while a merge or a cherry-pick is being committed.
+//! The check does nothing without `CLAUDE_CODE_SESSION_ID` (a commit of the
+//! user's own) and with `YHOOKY_OWN_LINES_ONLY=1` (set by what commits a
+//! session's own lines alone). While a merge or a cherry-pick is being
+//! committed, only the files that differ from the other side too are looked
+//! at. Ending the records needs no session.
 //!
 //! When git fails or the check takes more than [`LIMIT`]
 //! (`YHOOKY_COMMIT_CHECK_LIMIT_MS` sets another, in milliseconds), the
-//! commit is stopped once, saying that it was not checked.
+//! commit is stopped once, saying that it was not checked. Ending the records
+//! never fails and takes [`SETTLE_LIMIT`] (`YHOOKY_SETTLE_LIMIT_MS`) at the
+//! most; what it does not get to stays on record.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::{changed, docs, once, text::windows_path};
 
 const LIMIT: Duration = Duration::from_secs(4);
+const SETTLE_LIMIT: Duration = Duration::from_secs(2);
 /// How many files a message names.
 const SHOWN: usize = 10;
 
-/// What git prints for `args`, run where the hook runs, with its
-/// environment: `GIT_INDEX_FILE` names the index being committed.
-fn git(args: &[&str]) -> Result<Vec<u8>, String> {
-    let name = args.iter().find(|arg| !arg.starts_with('-')).unwrap_or(&"");
-    let mut command = Command::new("git");
-    // A commit made with these settings hands them on, and they change what
-    // the paths given here would name.
-    for name in [
-        "GIT_LITERAL_PATHSPECS",
-        "GIT_GLOB_PATHSPECS",
-        "GIT_NOGLOB_PATHSPECS",
-        "GIT_ICASE_PATHSPECS",
-    ] {
-        command.env_remove(name);
-    }
-    let out = command
+/// `default`, or the milliseconds the variable `var` gives.
+fn limit_of(var: &str, default: Duration) -> Duration {
+    std::env::var(var)
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+        .map_or(default, Duration::from_millis)
+}
+
+/// Writes to standard error, and goes on when nobody reads: a reader that
+/// left must not fail the commit.
+macro_rules! say {
+    ($($arg:tt)*) => {{
+        let _ = writeln!(std::io::stderr().lock(), $($arg)*);
+    }};
+}
+
+/// What git prints for `args`, run where the hook runs, with its environment
+/// (`GIT_INDEX_FILE` names the index being committed) and `input` on its
+/// standard input. None of the commands asked here writes the index, so one
+/// left running holds no lock.
+fn git_fed(args: &[&str], input: &str) -> Result<Vec<u8>, String> {
+    let name = args.first().copied().unwrap_or_default();
+    let failed = |why: std::io::Error| format!("git {name}: {why}");
+    let mut child = Command::new("git")
         .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|why| format!("git {name}: {why}"))?;
+        .stdin(if input.is_empty() {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(failed)?;
+    // Written beside the reading: neither pipe may fill up and hold the other.
+    let feeding = child.stdin.take().map(|mut stdin| {
+        let input = input.to_string();
+        std::thread::spawn(move || stdin.write_all(input.as_bytes()))
+    });
+    let out = child.wait_with_output().map_err(failed)?;
+    if let Some(feeding) = feeding {
+        let _ = feeding.join();
+    }
     if !out.status.success() {
         let why = String::from_utf8_lossy(&out.stderr);
         let why = why.lines().next().unwrap_or_default();
@@ -63,139 +95,164 @@ fn git(args: &[&str]) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
+fn git(args: &[&str]) -> Result<Vec<u8>, String> {
+    git_fed(args, "")
+}
+
 fn nul_separated(out: &[u8]) -> impl Iterator<Item = String> {
     out.split(|byte| *byte == 0)
         .filter(|part| !part.is_empty())
         .map(|part| String::from_utf8_lossy(part).into_owned())
 }
 
-/// What the check found.
-enum Found {
-    /// A merge or a cherry-pick: nothing to check.
-    Skip,
-    Checked {
-        /// Files another session changed since their last commit.
-        others: Vec<String>,
-        /// Files no session has a record of changing.
-        unknown: Vec<String>,
-    },
+/// A file of a diff: its path from the top, its blob id on the old side, and
+/// its mode and blob id on the new side.
+struct Entry {
+    name: String,
+    was: String,
+    mode: String,
+    blob: String,
 }
 
-/// The time of the last commit of each of `files` that was committed at
-/// `since` or later.
-fn committed_since(files: &[&str], since: u64) -> Result<HashMap<String, u64>, String> {
-    let mut times = HashMap::new();
-    let max_age = format!("--max-age={since}");
-    // In groups, so that no command line grows past what Windows takes.
-    for group in files.chunks(50) {
-        let mut args = vec![
-            "--literal-pathspecs",
-            "log",
-            &max_age,
-            "--format=%x01%ct",
-            "--name-only",
-            "-z",
-            "-c",
-            "--no-renames",
-            "--no-relative",
-            "--no-show-signature",
-            "--",
-        ];
-        args.extend(group);
-        let out = match git(&args) {
-            Ok(out) => out,
-            // Before the first commit there is nothing to list.
-            Err(why) => match git(&["rev-parse", "-q", "--verify", "HEAD"]) {
-                Ok(_) => return Err(why),
-                Err(_) => break,
-            },
+/// The entries of `git diff-index --raw -z` or `git diff-tree --raw -z`.
+fn entries(out: &[u8]) -> Vec<Entry> {
+    let mut parts = nul_separated(out);
+    let mut entries = Vec::new();
+    while let (Some(meta), Some(name)) = (parts.next(), parts.next()) {
+        let mut fields = meta.split(' ').skip(1);
+        let (Some(mode), Some(was), Some(blob)) = (fields.next(), fields.next(), fields.next())
+        else {
+            break;
         };
-        for commit in out.split(|byte| *byte == 1).filter(|c| !c.is_empty()) {
-            let mut parts = commit.split(|byte| matches!(byte, 0 | b'\n'));
-            let time = parts
-                .next()
-                .and_then(|t| String::from_utf8_lossy(t).parse::<u64>().ok())
-                .ok_or("git log: no time")?;
-            for name in parts.filter(|part| !part.is_empty()) {
-                let name = String::from_utf8_lossy(name).into_owned();
-                let last = times.entry(name).or_insert(time);
-                *last = time.max(*last);
-            }
-        }
+        entries.push(Entry {
+            name,
+            was: was.to_string(),
+            mode: mode.to_string(),
+            blob: blob.to_string(),
+        });
     }
-    Ok(times)
+    entries
 }
 
-fn check(session: &str) -> Result<Found, String> {
-    // Side by side: each start of git takes a good part of the time. Without
-    // a HEAD, git compares with the empty tree.
-    let (out, staged) = std::thread::scope(|scope| {
-        let staged = scope.spawn(|| {
-            git(&[
-                "diff",
-                "--cached",
-                "--name-only",
-                "-z",
-                "--no-renames",
-                "--no-relative",
-                "--ignore-submodules=none",
-            ])
-        });
-        let out = git(&[
-            "rev-parse",
-            "--show-toplevel",
-            "--git-path",
-            "MERGE_HEAD",
-            "--git-path",
-            "CHERRY_PICK_HEAD",
-        ]);
-        (out, staged.join())
-    });
-    let out = out?;
+/// The top of the repository, and whether any of `states` (files of the git
+/// folder) is there.
+fn top_and(states: &[&str]) -> Result<(PathBuf, Vec<PathBuf>), String> {
+    let mut args = vec!["rev-parse", "--show-toplevel"];
+    for state in states {
+        args.extend(["--git-path", state]);
+    }
+    let out = git(&args)?;
     let out = String::from_utf8_lossy(&out);
     let mut lines = out.lines().map(|line| PathBuf::from(windows_path(line)));
     let top = lines.next().ok_or("git rev-parse: no top")?;
-    if lines.any(|head| head.exists()) {
-        return Ok(Found::Skip);
-    }
     let top = changed::real(&top).ok_or("the top of the repository cannot be read")?;
-    let staged = staged.map_err(|_| "git diff failed")??;
-    let root = changed::root();
-    let mut theirs: Vec<(String, u64)> = Vec::new();
-    let mut unknown = Vec::new();
-    for file in nul_separated(&staged) {
-        let (other, own) = changed::changes_of(&root, &changed::key(&top, &file), session);
-        match other {
-            Some(at) => {
-                let at = at.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-                theirs.push((file, at));
-            }
-            None if !own => unknown.push(file),
-            None => {}
-        }
-    }
-    let mut others = Vec::new();
-    if let Some(oldest) = theirs.iter().map(|(_, at)| *at).min() {
-        let files: Vec<&str> = theirs.iter().map(|(file, _)| file.as_str()).collect();
-        // A file not listed was last committed before the oldest record.
-        let committed = committed_since(&files, oldest)?;
-        others = theirs
-            .into_iter()
-            .filter(|(file, at)| committed.get(file).is_none_or(|last| at > last))
-            .map(|(file, _)| file)
-            .collect();
-    }
-    Ok(Found::Checked { others, unknown })
+    Ok((top, lines.filter(|path| path.exists()).collect()))
 }
 
-fn listed(files: &[String]) -> String {
-    let mut lines: Vec<String> = files
-        .iter()
-        .take(SHOWN)
-        .map(|file| format!("  {file}"))
-        .collect();
-    if files.len() > SHOWN {
-        lines.push(format!("  ほか {} 件", files.len() - SHOWN));
+/// The index against the tree `against`.
+fn staged(against: &str) -> Result<Vec<u8>, String> {
+    git(&[
+        "diff-index",
+        "--cached",
+        "--raw",
+        "-z",
+        "--no-abbrev",
+        "--ignore-submodules=none",
+        against,
+    ])
+}
+
+/// What the commit takes. Before the first commit there is no HEAD to compare
+/// with, only the empty tree.
+fn committing() -> Result<Vec<Entry>, String> {
+    let out = staged("HEAD").or_else(|why| {
+        if git(&["rev-parse", "-q", "--verify", "HEAD"]).is_ok() {
+            return Err(why);
+        }
+        let empty = git(&["hash-object", "-t", "tree", "--stdin"])?;
+        staged(String::from_utf8_lossy(&empty).trim())
+    })?;
+    Ok(entries(&out))
+}
+
+/// What the check found.
+#[derive(Default)]
+struct Found {
+    top: PathBuf,
+    /// Files another session changed and has not committed, with the change
+    /// being committed: the blob ids before and after.
+    others: Vec<(String, String)>,
+    /// Files no session has a record of changing.
+    unknown: Vec<String>,
+    /// Files changed after this session's last record of them.
+    since: Vec<String>,
+}
+
+fn check(session: &str) -> Result<Found, String> {
+    // Side by side: each start of git takes a good part of the time.
+    let (place, staged) = std::thread::scope(|scope| {
+        let staged = scope.spawn(committing);
+        let place = top_and(&["MERGE_HEAD", "CHERRY_PICK_HEAD"]);
+        (place, staged.join())
+    });
+    let (top, sides) = place?;
+    let mut staged = staged.map_err(|_| "git diff-index failed")??;
+    // While a merge or a cherry-pick is committed, what is as on the other
+    // side came from there.
+    for side in &sides {
+        let heads = std::fs::read_to_string(side).map_err(|why| why.to_string())?;
+        for head in heads.lines() {
+            let differ = git(&["diff-index", "--cached", "--name-only", "-z", head])?;
+            let differ: HashSet<String> = nul_separated(&differ).collect();
+            staged.retain(|entry| differ.contains(&entry.name));
+        }
+    }
+    let root = changed::root();
+    let mut own_calls = HashSet::new();
+    let mut their_calls: HashMap<String, Vec<String>> = HashMap::new();
+    for (by, watched) in changed::running(&root) {
+        for watched in watched {
+            if by == session {
+                own_calls.insert(watched.key);
+            } else {
+                their_calls
+                    .entry(watched.key)
+                    .or_default()
+                    .push(watched.content);
+            }
+        }
+    }
+    let mut found = Found::default();
+    for Entry {
+        name, was, blob, ..
+    } in staged
+    {
+        let key = changed::key(&top, &name);
+        let file = top.join(&name);
+        let (own, theirs) = changed::records(&root, &key, session);
+        let writing = their_calls
+            .get(&key)
+            .is_some_and(|before| before.iter().any(|was| !changed::still(&file, was)));
+        if theirs || writing {
+            found.others.push((name, format!("{was} {blob}")));
+        } else if own_calls.contains(&key) {
+        } else if let Some(left) = own {
+            if !changed::still(&file, &left) {
+                found.since.push(name);
+            }
+        } else {
+            found.unknown.push(name);
+        }
+    }
+    found.top = top;
+    Ok(found)
+}
+
+fn listed<'a>(files: impl ExactSizeIterator<Item = &'a String>) -> String {
+    let count = files.len();
+    let mut lines: Vec<String> = files.take(SHOWN).map(|file| format!("  {file}")).collect();
+    if count > SHOWN {
+        lines.push(format!("  ほか {} 件", count - SHOWN));
     }
     lines.join("\n")
 }
@@ -207,47 +264,25 @@ fn once_dir() -> PathBuf {
     )
 }
 
-/// The key of a stop made when git did not tell the tree either.
+/// The key of a stop of a commit that was not checked.
 fn untold(session: &str) -> String {
     let cwd = std::env::current_dir().unwrap_or_default();
     format!("untold\n{session}\n{}", cwd.display())
 }
 
-/// Stops a commit that could not be checked, once for each `tree`. Without
-/// a tree (git does not tell it either), the next attempt goes through,
-/// whether git tells the tree by then or not.
-fn unchecked(why: &str, session: &str, tree: Option<&str>) -> ExitCode {
+/// Stops a commit that could not be checked; the next attempt goes through.
+fn unchecked(why: &str, session: &str) -> ExitCode {
     let dir = once_dir();
-    let stop = !once::forget(&dir, &untold(session))
-        && match tree {
-            Some(tree) => once::first_time(&dir, &format!("unchecked\n{session}\n{tree}")),
-            None => once::first_time(&dir, &untold(session)),
-        };
-    if !stop {
-        eprintln!("yhooky commit-check: 確認できないまま通した({why})");
+    let key = untold(session);
+    if once::forget(&dir, &key) || !once::first_time(&dir, &key) {
+        say!("yhooky commit-check: 確認できないまま通した({why})");
         return ExitCode::SUCCESS;
     }
-    eprintln!(
+    say!(
         "yhooky commit-check: 他の session の変更が入るかを確認できなかったので、commit を一度止めた({why})。\n\
          `git diff --cached` で内容を確認し、同じ commit を再実行すれば通る。"
     );
     ExitCode::FAILURE
-}
-
-/// The id of the tree being committed, when git tells it within `left`.
-/// Asked only when a stop needs it, and not at all without time left: a git
-/// left running would hold the index's lock under the commit.
-fn tree_within(left: Duration) -> Option<String> {
-    if left.is_zero() {
-        return None;
-    }
-    let (tell, told) = mpsc::channel();
-    std::thread::spawn(move || {
-        if let Ok(out) = git(&["write-tree"]) {
-            let _ = tell.send(String::from_utf8_lossy(&out).trim().to_string());
-        }
-    });
-    told.recv_timeout(left).ok()
 }
 
 /// Runs the check of one commit.
@@ -262,66 +297,158 @@ pub fn run() -> ExitCode {
     }
     // A git left running when the time is up must not hold the commit.
     crate::handles::keep_from_children();
+    let limit = limit_of("YHOOKY_COMMIT_CHECK_LIMIT_MS", LIMIT);
     let (tell, told) = mpsc::channel();
     let own = session.clone();
     std::thread::spawn(move || {
         let _ = tell.send(check(&own));
     });
-    let limit = std::env::var("YHOOKY_COMMIT_CHECK_LIMIT_MS")
-        .ok()
-        .and_then(|ms| ms.parse().ok())
-        .map_or(LIMIT, Duration::from_millis);
-    let left = || limit.saturating_sub(started.elapsed());
-    let found = match told.recv_timeout(left()) {
+    let found = match told.recv_timeout(limit.saturating_sub(started.elapsed())) {
         Ok(found) => found,
         Err(mpsc::RecvTimeoutError::Timeout) => {
             Err(format!("{} 秒以内に終わらない", limit.as_secs()))
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => Err("内部の失敗".to_string()),
     };
-    let (others, unknown) = match found {
-        Ok(Found::Skip) => return ExitCode::SUCCESS,
-        Ok(Found::Checked { others, unknown }) => (others, unknown),
+    let found = match found {
+        Ok(found) => found,
         Err(why) => {
             crate::log(&format!("commit-check: {why}"));
-            return unchecked(&why, &session, tree_within(left()).as_deref());
+            return unchecked(&why, &session);
         }
     };
-    if !unknown.is_empty() {
-        eprintln!(
-            "yhooky commit-check: どの session にも変更の記録が無い file が commit に含まれる(手作業か、記録に残らない方法での変更)。\n{}",
-            listed(&unknown)
-        );
-    }
     // Checked after all: a later failure stops again.
-    let checked = || {
-        once::forget(&once_dir(), &untold(&session));
-    };
-    if others.is_empty() {
-        checked();
-        return ExitCode::SUCCESS;
-    }
-    let Some(tree) = tree_within(left()) else {
-        let why = format!(
-            "git write-tree が終わらない。他の session が変更した file:\n{}",
-            listed(&others)
+    once::forget(&once_dir(), &untold(&session));
+    if !found.unknown.is_empty() {
+        say!(
+            "yhooky commit-check: どの session にも変更の記録が無い file が commit に含まれる(手作業か、記録に残らない方法での変更)。\n{}",
+            listed(found.unknown.iter())
         );
-        return unchecked(&why, &session, None);
-    };
-    checked();
-    let cwd = std::env::current_dir().unwrap_or_default();
-    let key = format!("others\n{session}\n{}\n{tree}", cwd.display());
-    if !once::first_time(&once_dir(), &key) {
+    }
+    if !found.since.is_empty() {
+        say!(
+            "yhooky commit-check: この session の記録の後に、記録に残らない方法で変わった file が commit に含まれる。\n{}",
+            listed(found.since.iter())
+        );
+    }
+    if found.others.is_empty() {
         return ExitCode::SUCCESS;
     }
+    let mut what: Vec<String> = found
+        .others
+        .iter()
+        .map(|(name, change)| format!("{name}\t{change}"))
+        .collect();
+    what.sort_unstable();
+    let key = format!(
+        "others\n{session}\n{}\n{}",
+        found.top.display(),
+        what.join("\n")
+    );
+    let dir = once_dir();
+    let files = listed(found.others.iter().map(|(name, _)| name));
+    if !once::first_time(&dir, &key) {
+        say!(
+            "yhooky commit-check: 次の file は、他の session の未 commit の変更が入っている可能性があるまま commit する。\n{files}"
+        );
+        return ExitCode::SUCCESS;
+    }
+    changed::prune_marks(&dir);
     let see = docs::pointer("。", "git.md", "");
-    eprintln!(
-        "yhooky commit-check: commit を止めた。次の file には、他の session が変更して、まだ commit していない内容がありうる。\n{}\n\
+    say!(
+        "yhooky commit-check: commit を止めた。次の file には、他の session が変更して、まだ commit していない内容がありうる。\n{files}\n\
          `git diff --cached -- <file>` で確認する。他の session の行があれば、自分の行だけを commit する\
          (`git stage-own-edit begin` のコピーがある file は `git stage-own-edit commit -m <message> <file>`、\
          無い file は `git apply --cached` で自分の行だけを index に入れて、path を指定せずに commit する{see})。\n\
-         全部を commit してよいと確認できたら、同じ commit を再実行すれば通る。",
-        listed(&others)
+         内容を確認したうえで、もう一度実行すれば通る(自分の行だけにして commit の内容が変わった場合は、もう一度だけ止まる)。"
     );
     ExitCode::FAILURE
+}
+
+/// Which of the files of the last commit are in the working tree as they are
+/// in HEAD, and have records or a running call: their records end.
+fn settle_committed() -> Result<(), String> {
+    // A commit of a rebase, or of a merge that put changes aside, is made
+    // while those changes are not in the working tree.
+    let (top, aside) = top_and(&["rebase-merge", "rebase-apply", "MERGE_AUTOSTASH"])?;
+    if !aside.is_empty() {
+        return Ok(());
+    }
+    const DIFF: [&str; 5] = ["diff-tree", "-r", "--raw", "-z", "--no-abbrev"];
+    let committed = git(&[&DIFF[..], &["HEAD^", "HEAD"]].concat())
+        // The first commit has nothing before it.
+        .or_else(|_| git(&[&DIFF[..], &["--root", "--no-commit-id", "HEAD"]].concat()))?;
+    let root = changed::root();
+    let held: HashSet<String> = changed::running(&root)
+        .into_iter()
+        .flat_map(|(_, watched)| watched)
+        .map(|watched| watched.key)
+        .collect();
+    let mut files = Vec::new();
+    for entry in entries(&committed) {
+        let key = changed::key(&top, &entry.name);
+        // A submodule has no records, and a name with a line end cannot be
+        // given to git by lines.
+        if entry.mode == "160000"
+            || entry.name.contains('\n')
+            || !(held.contains(&key) || changed::recorded(&root, &key))
+        {
+            continue;
+        }
+        let file = top.join(&entry.name);
+        match std::fs::symlink_metadata(&file) {
+            // Gone here and in HEAD.
+            Err(_) if entry.mode == "000000" => changed::settle(&root, &key, &file),
+            Ok(found) if found.is_symlink() => {
+                let to = std::fs::read_link(&file).map_err(|why| why.to_string())?;
+                let blob = git_fed(&["hash-object", "--stdin"], &to.to_string_lossy())?;
+                if String::from_utf8_lossy(&blob).trim() == entry.blob {
+                    changed::settle(&root, &key, &file);
+                }
+            }
+            Ok(found) if found.is_file() && entry.mode != "000000" => files.push((entry, key)),
+            _ => {}
+        }
+    }
+    // As git would store each (line ends and filters), then as the bytes
+    // are, for a file stored as it was before those settings.
+    for how in [&[][..], &["--no-filters"][..]] {
+        if files.is_empty() {
+            break;
+        }
+        let names: String = files
+            .iter()
+            // From the top, where the hook runs.
+            .map(|(entry, _)| format!("{}\n", entry.name))
+            .collect();
+        let out = git_fed(
+            &[&["hash-object"][..], how, &["--stdin-paths"]].concat(),
+            &names,
+        )?;
+        let out = String::from_utf8_lossy(&out);
+        let mut blobs = out.lines();
+        files.retain(|(entry, key)| {
+            let same = blobs.next() == Some(entry.blob.as_str());
+            if same {
+                changed::settle(&root, key, &top.join(&entry.name));
+            }
+            !same
+        });
+    }
+    Ok(())
+}
+
+/// Runs after a commit, whoever made it. Never fails.
+pub fn settle() -> ExitCode {
+    crate::handles::keep_from_children();
+    let (tell, told) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tell.send(settle_committed());
+    });
+    match told.recv_timeout(limit_of("YHOOKY_SETTLE_LIMIT_MS", SETTLE_LIMIT)) {
+        Ok(Ok(())) => {}
+        Ok(Err(why)) => crate::log(&format!("commit-check settle: {why}")),
+        Err(_) => crate::log("commit-check settle: not finished in time"),
+    }
+    ExitCode::SUCCESS
 }

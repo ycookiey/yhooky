@@ -1,16 +1,24 @@
 //! Which session changed which file, for `yhooky commit-check`
 //! (src/commit_check.rs). stage-own-edit-reminder writes it: after an Edit,
-//! Write, MultiEdit or Bash call, for each file whose content the call
-//! changed, tracked by git or not.
+//! Write, MultiEdit, NotebookEdit or Bash call, for each file whose content
+//! the call changed, tracked by git or not.
 //!
-//! One file per changed file and session,
-//! `<root>/<key of the repository's top and the path from it>/<session>`,
-//! where the root is `$YHOOKY_CHANGED_STATE_DIR`, else `claude-yhooky-changed`
-//! in the temporary folder. It holds a hash of the content as the change left
-//! it (`deleted` for a file that is gone), and its modification time is when
-//! the file was changed: the file's own modification time, kept within the
-//! call. Not the time of the writing, which comes after a `git commit` in the
-//! same command.
+//! Under `$YHOOKY_CHANGED_STATE_DIR`, else `claude-yhooky-changed` in the
+//! temporary folder:
+//!
+//! - `<key of the repository's top and the path from it>/<session>`: a
+//!   record. Two lines: what the file held as the session's last change left
+//!   it, and what it held before the session first changed it. It stands
+//!   until the file in the working tree is the same as in HEAD (`yhooky
+//!   commit-check settle`, run after a commit), or the session puts back what
+//!   was there before;
+//! - `<key>/.settled`: what the file held when its records were last ended
+//!   that way, so that a call that committed its own change records nothing
+//!   when it ends;
+//! - `.running/<session>/<tool_use_id>`: what the files a running Bash call
+//!   may change held before it, from its start to its end. The same for an
+//!   edit tool under `.editing`, which the check does not read: an edit
+//!   commits nothing, and one that fails or is refused may end unseen.
 //!
 //! Unlike the own marks of stage-own-edit-reminder, which say that a file
 //! holds no one else's changes, a record only says that the session changed
@@ -20,7 +28,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -30,9 +38,21 @@ use crate::text::comparable_path;
 /// Records older than this are removed.
 const KEPT: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// A Bash call that has not ended after this long is no longer taken as
+/// running: its end was not seen (interrupted, or refused at the permission
+/// prompt). Claude Code stops one that runs for longer than ten minutes.
+const RUNNING: Duration = Duration::from_secs(15 * 60);
 /// A larger file is told apart by its length and time, not read.
 const MAX_HASHED: u64 = 16 * 1024 * 1024;
-const DELETED: &str = "deleted";
+/// How much is read for one call, all files together; past it a file is told
+/// apart as a large one is.
+pub(crate) const MAX_READ: u64 = 32 * 1024 * 1024;
+/// How long one removal of old records may take; the next one goes on.
+const PRUNE_FOR: Duration = Duration::from_millis(300);
+/// What stands for a file that is not there.
+pub(crate) const GONE: &str = "deleted";
+/// What stands for a content before a change that was not seen.
+const UNSEEN: &str = "?";
 
 /// The folder the records are in.
 pub(crate) fn root() -> PathBuf {
@@ -115,8 +135,25 @@ fn folder_of(dir: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
     Some((folder, top))
 }
 
-/// What the file at `path` holds; None when there is no file.
-pub(crate) fn fingerprint(path: &Path) -> Option<String> {
+fn hash(bytes: &[u8]) -> String {
+    sha1_smol::Sha1::from(bytes).digest().to_string()
+}
+
+/// A file told apart without reading it.
+fn by_size(found: &fs::Metadata) -> Option<String> {
+    let at = found.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(format!("big:{}:{}", found.len(), at.as_nanos()))
+}
+
+fn read_hash(path: &Path) -> Option<String> {
+    let mut bytes = Vec::new();
+    fs::File::open(path).ok()?.read_to_end(&mut bytes).ok()?;
+    Some(hash(&bytes))
+}
+
+/// What the file at `path` holds; None when there is no file. `left` is how
+/// much may still be read.
+pub(crate) fn fingerprint(path: &Path, left: &mut u64) -> Option<String> {
     let found = fs::symlink_metadata(path).ok()?;
     if found.is_symlink() {
         let to = fs::read_link(path).ok()?;
@@ -125,13 +162,29 @@ pub(crate) fn fingerprint(path: &Path) -> Option<String> {
     if !found.is_file() {
         return None;
     }
-    if found.len() > MAX_HASHED {
-        let at = found.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
-        return Some(format!("big:{}:{}", found.len(), at.as_nanos()));
+    if found.len() > MAX_HASHED || found.len() > *left {
+        return by_size(&found);
     }
-    let mut bytes = Vec::new();
-    fs::File::open(path).ok()?.read_to_end(&mut bytes).ok()?;
-    Some(sha1_smol::Sha1::from(bytes).digest().to_string())
+    *left -= found.len();
+    read_hash(path)
+}
+
+/// What the file at `path` holds now, told the way `was` tells it.
+fn now_as(path: &Path, was: Option<&str>) -> String {
+    let now = match fs::symlink_metadata(path) {
+        Ok(found) if found.is_file() && was.is_some_and(|was| was.starts_with("big:")) => {
+            by_size(&found)
+        }
+        // What was read before is read again, whatever its size.
+        Ok(found) if found.is_file() && was.is_some_and(|was| was != GONE) => read_hash(path),
+        _ => fingerprint(path, &mut MAX_READ.clone()),
+    };
+    now.unwrap_or_else(|| GONE.to_string())
+}
+
+/// Whether the file at `path` holds what `was` tells.
+pub(crate) fn still(path: &Path, was: &str) -> bool {
+    now_as(path, Some(was)) == was
 }
 
 /// A file as it was before a call.
@@ -139,145 +192,341 @@ pub(crate) fn fingerprint(path: &Path) -> Option<String> {
 pub(crate) struct Watched {
     pub(crate) file: String,
     pub(crate) key: String,
-    /// None when there was no file.
-    pub(crate) content: Option<String>,
+    /// [`GONE`] when there was no file.
+    pub(crate) content: String,
 }
 
 impl Watched {
-    pub(crate) fn new(keys: &mut Keys, file: &Path) -> Option<Self> {
-        Some(Self {
-            key: keys.of(file)?,
-            content: fingerprint(file),
-            file: file.to_string_lossy().into_owned(),
-        })
-    }
-
-    /// Records the file for `session` when its content is no longer what it
-    /// was. `since` is when the call started.
-    pub(crate) fn record_change(&self, session: &str, since: Option<SystemTime>) {
-        let file = Path::new(&self.file);
-        let now = fingerprint(file);
-        if now == self.content {
-            return;
-        }
-        record(&self.key, session, file, now.as_deref(), since);
-    }
-}
-
-/// Writes that `session` changed the file of `key`, now holding `content`.
-fn record(key: &str, session: &str, file: &Path, content: Option<&str>, since: Option<SystemTime>) {
-    let now = SystemTime::now();
-    let at = match fs::symlink_metadata(file).and_then(|m| m.modified()) {
-        // A copy may keep the time of what it was made from.
-        Ok(modified) => modified.max(since.unwrap_or(modified)).min(now),
-        // Gone: at some time after the call started.
-        Err(_) => since.unwrap_or(now),
-    };
-    let root = root();
-    let folder = root.join(key);
-    if fs::create_dir_all(&folder).is_err() {
-        return;
-    }
-    let path = folder.join(session);
-    if fs::write(&path, content.unwrap_or(DELETED)).is_err() {
-        return;
-    }
-    if let Ok(written) = fs::File::options().write(true).open(&path) {
-        let _ = written.set_modified(at);
-    }
-    prune(&root);
-}
-
-/// Removes old records, at most once a day.
-fn prune(root: &Path) {
-    let age = |path: &Path| {
-        fs::metadata(path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|at| at.elapsed().ok())
-    };
-    let stamp = root.join(".pruned");
-    if stamp.exists() && age(&stamp).is_none_or(|age| age < DAY) {
-        return;
-    }
-    if fs::write(&stamp, "").is_err() {
-        return;
-    }
-    let entries = |dir: &Path| {
-        fs::read_dir(dir)
-            .into_iter()
+    /// The file, and for a link to a file also the file it leads to, which
+    /// is what an edit through the link changes.
+    pub(crate) fn of(keys: &mut Keys, file: &Path, left: &mut u64) -> Vec<Self> {
+        let linked = fs::symlink_metadata(file)
+            .is_ok_and(|found| found.is_symlink())
+            .then(|| real(file))
             .flatten()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-    };
-    // What an edit found before it, left by a call whose end no hook saw.
-    for folder in entries(&root.join(".before")) {
-        for path in entries(&folder) {
-            if age(&path).is_some_and(|age| age > DAY) {
-                let _ = fs::remove_file(&path);
-            }
-        }
-        let _ = fs::remove_dir(&folder);
-    }
-    for folder in entries(root).filter(|path| path.is_dir()) {
-        for path in entries(&folder) {
-            if age(&path).is_some_and(|age| age > KEPT) {
-                let _ = fs::remove_file(&path);
-            }
-        }
-        // Fails while anything is left in it.
-        let _ = fs::remove_dir(&folder);
+            .filter(|to| to.is_file());
+        std::iter::once(file.to_path_buf())
+            .chain(linked)
+            .filter_map(|file| {
+                Some(Self {
+                    key: keys.of(&file)?,
+                    content: fingerprint(&file, left).unwrap_or_else(|| GONE.to_string()),
+                    file: file.to_string_lossy().into_owned(),
+                })
+            })
+            .collect()
     }
 }
 
-/// When each session other than `own` changed the file of `key`, the latest
-/// first, and whether `own` has a record of it.
-pub(crate) fn changes_of(root: &Path, key: &str, own: &str) -> (Option<SystemTime>, bool) {
-    let mut others = None;
-    let mut mine = false;
-    for entry in fs::read_dir(root.join(key))
+/// Where the calls of one kind are kept while they run.
+#[derive(Clone, Copy)]
+pub(crate) enum Held {
+    Bash,
+    Edit,
+}
+
+impl Held {
+    fn folder(self) -> &'static str {
+        match self {
+            Held::Bash => ".running",
+            Held::Edit => ".editing",
+        }
+    }
+}
+
+/// Keeps what a call found before it, while it runs.
+pub(crate) fn hold(kind: Held, session: &str, call: &str, watched: &[Watched]) {
+    let folder = root().join(kind.folder()).join(session);
+    if let Ok(text) = serde_json::to_string(watched)
+        && fs::create_dir_all(&folder).is_ok()
+    {
+        let _ = fs::write(folder.join(call), text);
+    }
+}
+
+/// Takes back what [`hold`] kept for a call that has ended.
+pub(crate) fn release(kind: Held, session: &str, call: &str) -> Option<Vec<Watched>> {
+    let path = root().join(kind.folder()).join(session).join(call);
+    let text = fs::read_to_string(&path).ok()?;
+    let _ = fs::remove_file(&path);
+    serde_json::from_str(&text).ok()
+}
+
+fn entries(dir: &Path) -> impl Iterator<Item = fs::DirEntry> {
+    fs::read_dir(dir)
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
-    {
-        if entry.file_name().to_string_lossy() == own {
-            mine = true;
-        } else if let Ok(at) = entry.metadata().and_then(|m| m.modified()) {
-            others = others.max(Some(at));
+}
+
+/// What the running Bash calls found, each with its session.
+pub(crate) fn running(root: &Path) -> Vec<(String, Vec<Watched>)> {
+    let mut running = Vec::new();
+    for session in entries(&root.join(".running")) {
+        let name = session.file_name().to_string_lossy().into_owned();
+        for call in entries(&session.path()) {
+            let fresh = age(&call.path()).is_none_or(|age| age < RUNNING);
+            if fresh
+                && let Ok(text) = fs::read_to_string(call.path())
+                && let Ok(watched) = serde_json::from_str(&text)
+            {
+                running.push((name.clone(), watched));
+            }
         }
     }
-    (others, mine)
+    running
+}
+
+/// Records for `session` each of `watched` that no longer holds what it did.
+pub(crate) fn record_changes(session: &str, watched: &[Watched]) {
+    for watched in watched {
+        let now = now_as(Path::new(&watched.file), Some(&watched.content));
+        if now != watched.content {
+            record(&watched.key, session, Some(&watched.content), &now);
+        }
+    }
+}
+
+/// Records for `session` the file at `path`, changed by a call whose start
+/// was not seen.
+pub(crate) fn record_unseen(session: &str, path: &Path) {
+    if let Some(key) = Keys::default().of(path) {
+        record(&key, session, None, &now_as(path, None));
+    }
+}
+
+/// Writes that `session` changed the file of `key`, which held `before` and
+/// now holds `after`.
+fn record(key: &str, session: &str, before: Option<&str>, after: &str) {
+    let root = root();
+    let folder = root.join(key);
+    let own = folder.join(session);
+    let settled = fs::read_to_string(folder.join(".settled")).unwrap_or_default();
+    // Committed before the call that made the change ended.
+    if settled.lines().any(|line| line == after) {
+        let _ = fs::remove_file(own);
+        return;
+    }
+    let first = fs::read_to_string(&own)
+        .ok()
+        .and_then(|text| text.lines().nth(1).map(str::to_string));
+    let base = first.as_deref().or(before).unwrap_or(UNSEEN);
+    // Put back as it was before the session came.
+    if after == base {
+        let _ = fs::remove_file(own);
+        return;
+    }
+    if fs::create_dir_all(&folder).is_err()
+        || fs::write(&own, format!("{after}\n{base}\n")).is_err()
+    {
+        return;
+    }
+    let _ = fs::remove_file(folder.join(".settled"));
+    prune(&root);
+}
+
+/// Whether `session` has a record of the file of `key`, and what it says the
+/// file held; and whether another session has one.
+pub(crate) fn records(root: &Path, key: &str, session: &str) -> (Option<String>, bool) {
+    let mut own = None;
+    let mut others = false;
+    for entry in entries(&root.join(key)) {
+        let name = entry.file_name();
+        if name.to_string_lossy() == session {
+            own = fs::read_to_string(entry.path())
+                .ok()
+                .and_then(|text| text.lines().next().map(str::to_string));
+        } else if name != ".settled" {
+            others = true;
+        }
+    }
+    (own, others)
+}
+
+/// Whether any session has a record of the file of `key`.
+pub(crate) fn recorded(root: &Path, key: &str) -> bool {
+    entries(&root.join(key)).any(|entry| entry.file_name() != ".settled")
+}
+
+/// Ends the records of the file of `key`, which is at `file` as in HEAD.
+pub(crate) fn settle(root: &Path, key: &str, file: &Path) {
+    let folder = root.join(key);
+    let mut held = Vec::new();
+    match fs::symlink_metadata(file) {
+        Err(_) => held.push(GONE.to_string()),
+        Ok(found) => {
+            // Both ways a later record may tell it.
+            held.extend(fingerprint(file, &mut MAX_READ.clone()));
+            if found.is_file() {
+                held.extend(by_size(&found));
+            }
+        }
+    }
+    if fs::create_dir_all(&folder).is_err() {
+        return;
+    }
+    for entry in entries(&folder) {
+        let _ = fs::remove_file(entry.path());
+    }
+    let _ = fs::write(folder.join(".settled"), held.join("\n"));
+}
+
+fn age(path: &Path) -> Option<Duration> {
+    fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|at| SystemTime::now().duration_since(at).ok())
+}
+
+/// Removes the files in `dir` older than `kept`, and `dir` when nothing is
+/// left.
+fn empty_old(dir: &Path, kept: Duration) {
+    for entry in entries(dir) {
+        if age(&entry.path()).is_some_and(|age| age > kept) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    // Fails while anything is left in it.
+    let _ = fs::remove_dir(dir);
+}
+
+/// Removes old records, a pass a day. A pass that takes long is stopped, and
+/// the next write goes on from where it was.
+fn prune(root: &Path) {
+    prune_for(root, PRUNE_FOR);
+}
+
+fn prune_for(root: &Path, time: Duration) {
+    let done = root.join(".pruned");
+    let reached = root.join(".pruning");
+    let from = fs::read_to_string(&reached).ok();
+    if from.is_none() && done.exists() && age(&done).is_none_or(|age| age < DAY) {
+        return;
+    }
+    let started = Instant::now();
+    if from.is_none() {
+        // What running calls left, whose end no hook saw.
+        for kind in [Held::Bash, Held::Edit] {
+            for session in entries(&root.join(kind.folder())) {
+                empty_old(&session.path(), DAY);
+            }
+        }
+    }
+    let mut names: Vec<String> = entries(root)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with('.'))
+        .filter(|name| from.as_ref().is_none_or(|from| name > from))
+        .collect();
+    names.sort_unstable();
+    for name in names {
+        empty_old(&root.join(&name), KEPT);
+        if started.elapsed() >= time {
+            let _ = fs::write(&reached, name);
+            return;
+        }
+    }
+    let _ = fs::remove_file(&reached);
+    let _ = fs::write(&done, "");
+}
+
+/// Removes the files in `dir` older than the records are kept, once a day.
+pub(crate) fn prune_marks(dir: &Path) {
+    let done = dir.join(".pruned");
+    if done.exists() && age(&done).is_none_or(|age| age < DAY) {
+        return;
+    }
+    let started = Instant::now();
+    for entry in entries(dir) {
+        if age(&entry.path()).is_some_and(|age| age > KEPT) {
+            let _ = fs::remove_file(entry.path());
+        }
+        if started.elapsed() >= PRUNE_FOR {
+            return;
+        }
+    }
+    let _ = fs::write(&done, "");
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn made(root: &Path, name: &str, days: u32) -> PathBuf {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "").unwrap();
+        let at = SystemTime::now() - DAY * days;
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+        path
+    }
+
     #[test]
     fn removes_old_records_once_a_day() {
         let root = tempfile::tempdir().unwrap();
-        let file = |name: &str, days: u64| {
-            let path = root.path().join(name);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(&path, "").unwrap();
-            let at = SystemTime::now() - DAY * days as u32;
-            fs::File::options()
-                .write(true)
-                .open(&path)
-                .unwrap()
-                .set_modified(at)
-                .unwrap();
-            path
-        };
-        let old = file("k1/s", 15);
-        let kept = file("k2/s", 13);
-        let edit = file(".before/s/toolu", 2);
+        let old = made(root.path(), "k1/s", 15);
+        let kept = made(root.path(), "k2/s", 13);
+        let held = made(root.path(), ".running/s/toolu", 2);
+        let edit = made(root.path(), ".editing/s/toolu", 2);
         prune(root.path());
         assert!(!old.parent().unwrap().exists());
-        assert!(kept.exists() && !edit.exists());
-        let old = file("k3/s", 15);
+        assert!(kept.exists() && !held.exists() && !edit.exists());
+        let old = made(root.path(), "k3/s", 15);
         prune(root.path());
         assert!(old.exists(), "not again within a day");
+    }
+
+    #[test]
+    fn a_pass_out_of_time_is_gone_on_with() {
+        let root = tempfile::tempdir().unwrap();
+        let old: Vec<PathBuf> = (0..3)
+            .map(|n| made(root.path(), &format!("k{n}/s"), 15))
+            .collect();
+        for gone in 1..=3 {
+            assert!(!root.path().join(".pruned").exists());
+            prune_for(root.path(), Duration::ZERO);
+            assert_eq!(old.iter().filter(|path| !path.exists()).count(), gone);
+        }
+        prune_for(root.path(), Duration::ZERO);
+        assert!(root.path().join(".pruned").exists());
+    }
+
+    #[test]
+    fn reads_no_more_than_it_may() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("a");
+        fs::write(&file, "0123456789").unwrap();
+        let mut left = 15;
+        let read = fingerprint(&file, &mut left).unwrap();
+        let sized = fingerprint(&file, &mut left).unwrap();
+        assert!(!read.starts_with("big:") && sized.starts_with("big:10:"));
+        // Each is compared the way it was told.
+        assert!(still(&file, &read) && still(&file, &sized));
+        fs::write(&file, "9876543210x").unwrap();
+        assert!(!still(&file, &read) && !still(&file, &sized));
+    }
+
+    #[test]
+    fn a_link_to_a_file_is_watched_with_the_file() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("r/.git")).unwrap();
+        fs::write(root.path().join("r/a.md"), "one").unwrap();
+        let link = root.path().join("link.md");
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(root.path().join("r/a.md"), &link);
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(root.path().join("r/a.md"), &link);
+        // Making a link needs a right that not every Windows account has.
+        if made.is_err() {
+            return;
+        }
+        let watched = Watched::of(&mut Keys::default(), &link, &mut MAX_READ.clone());
+        assert_eq!(watched.len(), 1, "the link itself is in no repository");
+        assert!(watched[0].file.ends_with("a.md"));
     }
 
     #[test]

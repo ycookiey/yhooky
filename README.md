@@ -38,7 +38,7 @@ Register yhooky once per event under `hooks` in `settings.json`. With `args`, it
   "hooks": {
     "PreToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "yhooky", "args": ["hook"], "timeout": 10 }] }],
     "PostToolUse": [{ "matcher": "*", "hooks": [{ "type": "command", "command": "yhooky", "args": ["hook"], "timeout": 10 }] }],
-    "PostToolUseFailure": [{ "matcher": "Bash", "hooks": [{ "type": "command", "command": "yhooky", "args": ["hook"], "timeout": 10 }] }],
+    "PostToolUseFailure": [{ "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit", "hooks": [{ "type": "command", "command": "yhooky", "args": ["hook"], "timeout": 10 }] }],
     "Stop": [{ "hooks": [{ "type": "command", "command": "yhooky", "args": ["hook"], "timeout": 15 }] }],
     "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "yhooky", "args": ["hook"], "timeout": 10 }] }]
   }
@@ -153,7 +153,7 @@ message = '''Use sed-keep-eol instead of sed -i.'''
 | `rm-junction-guard` | PreToolUse (Bash) | Stops `rm -r` on a folder that is, or holds within three levels, a node_modules folder (it can delete through a junction). It stops every time, and the message gives a Windows command (cmd's `rmdir`) to use instead, so turn it on only on Windows. The folder is looked for where the `cd` commands before the `rm` lead. A target named by a variable, a glob or a substitution is not looked at |
 | `askuser-label-guard` | PreToolUse (AskUserQuestion) | Stops when an option label does not start with an ID A, B, C, ... (one or two digits may follow the letter, as in `A10`; only the first line of a label is read), or when an option of a question with a preview has a description (it is not shown). Asks for long explanations to go to a ysidepaney note |
 | `sendfile-to-ysidepaney` | PreToolUse (SendUserFile) | Puts images in ysidepaney. For videos (mp4, mov, webm, mkv, avi, m4v, wmv), opens their folder in Explorer with the file selected, keeps other windows from taking input while it opens, and minimizes it right after (Windows only; the window shows for a moment). Then stops SendUserFile. For files it could not place or open, and for other files, asks to send them again |
-| `stage-own-edit-reminder` | PreToolUse (Edit, Write, Bash), PostToolUse (Edit, Write, MultiEdit, Bash), PostToolUseFailure (Bash) | Stops the first edit of a tracked file that differs from HEAD, and asks to take a copy with `git stage-own-edit begin` before sending it again (once per session and file; the edit sent again goes through; a copy counts as begun only while it matches the current file). It marks the tracked files it checks, once per session, and after each Edit, Write or MultiEdit of a marked file, the mark records a hash of the file as the edit left it, for `git-add-own-check`. The mark notes instead that the file changed, and no later edit in the session records a hash for it, when the session's first edit of the file was stopped or went through on a `begin` copy (in both cases the file already held changes), or when an edit begins on a marked file that no longer has the recorded hash. A file a Bash command changes counts as the session's own change as well: before a call that may write (not `ls`, `cat`, `grep`, `git diff` and the like), up to 20 tracked files the command may change are noted as in HEAD, as the session's last edit left them, or neither; after the call (also one that failed, when the hook is registered for PostToolUseFailure), a file whose content changed and that was one of the first two gets its mark written with the new hash, as an Edit would. A file that was neither (it may hold another session's lines), a mark that says the file changed, a call that took more than a minute (`duration_ms`) and a call in the background write nothing. The files are those named on the command line, then those named in the code the command runs: a script it names (`python fix.py`, `./fix.sh`; also `node`, `bash`, `perl`, `ruby`, `deno run`, `bun`, `npx tsx`; the first 256 KB), a script a heredoc of the same command writes and runs, and code given to an interpreter (`python - <<'EOF'`, `python -c`, `node -e`). From that text the string literals and words with an extension that name a file are taken, seen from the folder the command runs in, the top of its repository, folders the text names. Variables the command sets itself (`P=docs; … $P/plan.md`) are filled in when that is sure: set by an assignment on its own, outside subshells, groups, branches, loops and pipes, in a command that uses nothing such as `eval`, `source` or `case`. A file the command changes without naming it in any of these (a name put together from parts, a module a script imports) is not looked at. A known weakness: a file named and not changed by the command, which another session changes while the call runs, gets this session's mark. The mark's key holds the repository's top as well as the file's path, so the same path in another repository is another file. It also records which session changed which file, for [`yhooky commit-check`](#commit-check) |
+| `stage-own-edit-reminder` | PreToolUse (Edit, Write, MultiEdit, NotebookEdit, Bash), PostToolUse (Edit, Write, MultiEdit, NotebookEdit, Bash), PostToolUseFailure (Bash) | Stops the first edit of a tracked file that differs from HEAD, and asks to take a copy with `git stage-own-edit begin` before sending it again (once per session and file; the edit sent again goes through; a copy counts as begun only while it matches the current file). It marks the tracked files it checks, once per session, and after each Edit, Write or MultiEdit of a marked file, the mark records a hash of the file as the edit left it, for `git-add-own-check`. The mark notes instead that the file changed, and no later edit in the session records a hash for it, when the session's first edit of the file was stopped or went through on a `begin` copy (in both cases the file already held changes), or when an edit begins on a marked file that no longer has the recorded hash. A file a Bash command changes counts as the session's own change as well: before a call that may write (not `ls`, `cat`, `grep`, `git diff` and the like), up to 20 tracked files the command may change are noted as in HEAD, as the session's last edit left them, or neither; after the call (also one that failed, when the hook is registered for PostToolUseFailure), a file whose content changed and that was one of the first two gets its mark written with the new hash, as an Edit would. A file that was neither (it may hold another session's lines), a mark that says the file changed, a call that took more than a minute (`duration_ms`) and a call in the background write nothing. The files are those named on the command line, then those named in the code the command runs: a script it names (`python fix.py`, `./fix.sh`; also `node`, `bash`, `perl`, `ruby`, `deno run`, `bun`, `npx tsx`; the first 256 KB), a script a heredoc of the same command writes and runs, and code given to an interpreter (`python - <<'EOF'`, `python -c`, `node -e`). From that text the string literals and words with an extension that name a file are taken, seen from the folder the command runs in, the top of its repository, folders the text names. Variables the command sets itself (`P=docs; … $P/plan.md`) are filled in when that is sure: set by an assignment on its own, outside subshells, groups, branches, loops and pipes, in a command that uses nothing such as `eval`, `source` or `case`. A file the command changes without naming it in any of these (a name put together from parts, a module a script imports) is not looked at. A known weakness: a file named and not changed by the command, which another session changes while the call runs, gets this session's mark. The mark's key holds the repository's top as well as the file's path, so the same path in another repository is another file. It also records which session changed which file, for [`yhooky commit-check`](#commit-check) |
 | `git-add-own-check` | PreToolUse (Bash) | Stops `git add <file>` (or `git stage <file>`) of a tracked file that differs from HEAD, unless the mark and hash `stage-own-edit-reminder` leaves (so enable both) let it through: the file was as in HEAD when the session first edited it with Edit or Write, and it is still as the session's last Edit, Write or MultiEdit left it. A file that already held changes at the session's first edit (whether that edit was stopped or went through on a `begin` copy), or that changed from the shell or by another session after one of the session's edits, is stopped even when the session edited it afterwards. It stops once per session and file to check the diff first (the command sent again goes through), and every time for a file with a `git stage-own-edit begin` copy that the mark does not let through (a copy left from earlier work on a file the session found as in HEAD does not stop it), asking to stage the session's own lines with `git stage-own-edit stage` |
 | `push-check-reminder` | PreToolUse (Bash) | Stops `git push` the first time for each session, repository and HEAD, with the checks to run before a push. The same push sent again goes through. When the command runs other commands too (`git add … && git push`; `cd` and commands that only filter the output aside), the message starts by saying that none of them ran either, and asks to check with `git status` and `git log -1` before sending it again. A push chained after a `git commit` in the same command is stopped every time, asking to send the commit first: a hook sees the command before it runs, so the commit made there could not be checked (by this check or by `private-word-guard`) before it is pushed. For a push to a public repository whose commits to push (since the upstream, else since origin's default branch) change text for readers (README, CHANGELOG, CONTRIBUTING or LICENSE files, Markdown (`.md`/`.mdx`), `package.json`, or added comment lines; counted as changed when the base to compare with is unknown), it also asks for a subagent to review that text, reading it as an intended user who does not know the author and checking that it does not assume the author's setup, the history of the work, or terms used only in the author's conversations with the agent |
 | `public-repo-writing-reminder` | PreToolUse (Edit, Write, Bash, PowerShell) | In a public repository, notes that it is a product for other people, and asks to decide first who the intended users are and what they are promised (what it does, supported environments, install and removal, limits), to write for them without assuming the author's setup, the history of the work or terms used only in the author's conversations with the agent, to use the language of the README and existing commits, and to compare with the usual form of public repositories of its kind. Once per session and repository at each of two points: the first file written, and the first `gh pr create` or `gh release create` (the repository named by `-R`/`--repo`, else where the command runs). At the second point it adds that the description cannot be made private afterwards. Whether a repository is public is found as in `wago-verb-reminder` |
@@ -176,39 +176,57 @@ message = '''Use sed-keep-eol instead of sed -i.'''
 
 ### commit-check
 
-Sessions that work in one working tree can commit each other's lines (`git commit -a`, `git add <folder>`, `git commit -- <path>`). `yhooky commit-check` runs as git's pre-commit hook, where the index holds exactly what is about to be committed, however the command was written.
+Sessions that work in one working tree can commit each other's lines (`git commit -a`, `git add <folder>`, `git commit -- <path>`). `yhooky commit-check` runs as git's pre-commit hook, where the index holds exactly what is about to be committed, however the command was written. `yhooky commit-check settle` runs as the post-commit hook and forgets the changes that are now committed.
 
-It needs the record of who changed what, so turn on `stage-own-edit-reminder` and register `yhooky hook` for PreToolUse, PostToolUse and PostToolUseFailure as under "Setup". Then add the hook to a repository, as `.git/hooks/pre-commit`:
+Set it up in this order:
 
-```sh
-#!/bin/sh
-command -v yhooky >/dev/null || exit 0
-exec yhooky commit-check
-```
+1. Install a yhooky that has `commit-check`. An older one on `PATH` does not know the command and **fails every commit** once the hook is set (`unknown command commit-check`)
+2. Turn on `stage-own-edit-reminder`, which records who changed what, and register `yhooky hook` for PreToolUse, PostToolUse and PostToolUseFailure as under "Setup"
+3. Add the two hooks. To one repository, as `.git/hooks/pre-commit`:
 
-or, with git 2.54 or later, to every repository at once, beside the hooks each one has:
+   ```sh
+   #!/bin/sh
+   command -v yhooky >/dev/null || exit 0
+   exec yhooky commit-check
+   ```
 
-```sh
-git config --global hook.yhooky.command 'command -v yhooky >/dev/null || exit 0; yhooky commit-check'
-git config --global hook.yhooky.event pre-commit
-```
+   and `.git/hooks/post-commit`:
 
-Remove the file, or the two settings, to turn it off.
+   ```sh
+   #!/bin/sh
+   command -v yhooky >/dev/null || exit 0
+   exec yhooky commit-check settle
+   ```
 
-- A commit is stopped when it takes a file that another session changed since the file was last committed. The same session committing the same content again goes through
-- A file no session has a record of changing is named, and the commit goes through
-- Nothing is done outside Claude Code (no `CLAUDE_CODE_SESSION_ID`), with `YHOOKY_OWN_LINES_ONLY=1` (set it where only a session's own lines are committed), or while a merge or a cherry-pick is being committed
-- When git fails or the check takes more than 4 seconds (`YHOOKY_COMMIT_CHECK_LIMIT_MS`), the commit is stopped once, saying that it was not checked
-- Records are kept under `$YHOOKY_CHANGED_STATE_DIR`, else `claude-yhooky-changed` in the system temporary folder, for 14 days; what was let through once, under `$YHOOKY_COMMIT_CHECK_STATE_DIR`, else `claude-yhooky-commit-check` there
+   Or, with git 2.54 or later, to every repository at once, beside the hooks each one has:
 
-What it misses:
+   ```sh
+   git config --global hook.yhooky-check.command 'command -v yhooky >/dev/null || exit 0; yhooky commit-check'
+   git config --global hook.yhooky-check.event pre-commit
+   git config --global hook.yhooky-settle.command 'command -v yhooky >/dev/null || exit 0; yhooky commit-check settle'
+   git config --global hook.yhooky-settle.event post-commit
+   ```
 
-- Changes without a record: by hand, by a Bash call in the background or longer than a minute, to files a command does not name (also a folder removed as a whole, or a name put together from parts), or through other tools. A file changed and committed by one Bash call is not yet recorded at the commit, so it may be named as unknown
-- Another session's content that the committing command itself moves or copies (`mv theirs own && git commit ...`), and a submodule's commit that another session moved (no file of the superproject changed)
-- A file another session committed in part: the commit is later than the record, so the lines left over are not noticed
-- A change another session makes in the same second as the commit, right after it
-- A change that was undone keeps its record, so a later commit of that file may be stopped once
+Remove the files, or the settings, to turn it off (before going back to an older yhooky).
+
+A change stays on record until the file in the working tree is the same as in HEAD, or its session puts back what was there before. A commit of only a part of a file leaves it on record.
+
+- A commit is stopped when it takes a file that another session has such a record of, or that a command still running in another session has changed. The same session committing the same change to those files again goes through, and names them
+- A file no session has a record of, or that changed after the committing session's record, is named, and the commit goes through
+- The check does nothing outside Claude Code (no `CLAUDE_CODE_SESSION_ID`) and with `YHOOKY_OWN_LINES_ONLY=1` (set it where only a session's own lines are committed). While a merge or a cherry-pick is being committed, it looks only at the files that differ from the other side too
+- When git fails or the check takes more than 4 seconds (`YHOOKY_COMMIT_CHECK_LIMIT_MS`), the commit is stopped once, saying that it was not checked. The post-commit hook takes 2 seconds at the most (`YHOOKY_SETTLE_LIMIT_MS`) and never fails; on a busy machine it may not get to every file, which then stays on record
+- Records are kept under `$YHOOKY_CHANGED_STATE_DIR`, else `claude-yhooky-changed` in the system temporary folder, for 14 days; what was let through once, under `$YHOOKY_COMMIT_CHECK_STATE_DIR`, else `claude-yhooky-commit-check` there. Without the post-commit hook, records stay for the 14 days, and a commit of such a file is stopped once for each new content
+
+What is recorded: the files an Edit, Write, MultiEdit or NotebookEdit changes, and those a Bash command changes and names, on its command line (also `{a,b}`, a redirect into a folder the command makes, `cp -t`, `dd of=`, and the files under a folder `cp` or `mv` is given) or in a script it runs. The matchers of the hooks must take in Bash and these edit tools.
+
+What it misses (such a change is named, not stopped):
+
+- Changes by hand, by the PowerShell tool or other tools, by a Bash call in the background or longer than a minute, and to files a command does not name (a glob, `git apply`, `git stash pop`, `rm -r <folder>`, a name put together from parts, a script the same command writes other than by a heredoc)
+- Content of another session that the committing command itself moves or copies (`mv theirs own && git commit ...`): it is this session's change, and is not named
+- A submodule's commit that another session moved (no file of the superproject changed)
 - `git commit --no-verify`, `rebase`, `cherry-pick` and `revert` do not run the check
+
+It may stop a commit where nothing is wrong: a command running in another session that only names a file which the committing session changes meanwhile; also for 15 minutes after such a command was interrupted, since its end is not seen.
 
 ### turn-state
 
