@@ -65,6 +65,9 @@ const MAX_FILES: usize = 20;
 /// what (src/changed.rs): more than get a mark, as watching one starts no
 /// git.
 const MAX_WATCHED: usize = 80;
+/// The same for paths that name nothing yet: most words of a command do, and
+/// looking at one is cheap.
+const MAX_ABSENT: usize = 200;
 /// A call that took longer than this many seconds is not trusted with a mark.
 const LONG_SECS: u64 = 60;
 
@@ -332,14 +335,14 @@ pub(super) fn before(input: &Input) {
                     files.push(file);
                 }
             } else if let Some(path) = may_be_made(&part.dir, word)
-                && absent.len() < MAX_WATCHED
+                && absent.len() < MAX_ABSENT
                 && !absent.contains(&path)
             {
                 absent.push(path);
             }
         }
         for path in copied_into(&part.dir, &words) {
-            if absent.len() < MAX_WATCHED && !absent.contains(&path) {
+            if absent.len() < MAX_ABSENT && !absent.contains(&path) {
                 absent.push(path);
             }
         }
