@@ -37,7 +37,18 @@ const SHOWN: usize = 10;
 /// environment: `GIT_INDEX_FILE` names the index being committed.
 fn git(args: &[&str]) -> Result<Vec<u8>, String> {
     let name = args.iter().find(|arg| !arg.starts_with('-')).unwrap_or(&"");
-    let out = Command::new("git")
+    let mut command = Command::new("git");
+    // A commit made with these settings hands them on, and they change what
+    // the paths given here would name.
+    for name in [
+        "GIT_LITERAL_PATHSPECS",
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ] {
+        command.env_remove(name);
+    }
+    let out = command
         .args(args)
         .stdin(Stdio::null())
         .output()
@@ -85,6 +96,7 @@ fn committed_since(files: &[&str], since: u64) -> Result<HashMap<String, u64>, S
             "-c",
             "--no-renames",
             "--no-relative",
+            "--no-show-signature",
             "--",
         ];
         args.extend(group);
@@ -193,21 +205,22 @@ fn once_dir() -> PathBuf {
     )
 }
 
+/// The key of a stop made when git did not tell the tree either.
+fn untold(session: &str) -> String {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    format!("untold\n{session}\n{}", cwd.display())
+}
+
 /// Stops a commit that could not be checked, once for each `tree`. Without
-/// a tree (git does not tell it either), every other attempt goes through.
+/// a tree (git does not tell it either), the next attempt goes through,
+/// whether git tells the tree by then or not.
 fn unchecked(why: &str, session: &str, tree: Option<&str>) -> ExitCode {
     let dir = once_dir();
-    let stop = match tree {
-        Some(tree) => once::first_time(&dir, &format!("unchecked\n{session}\n{tree}")),
-        None => {
-            let cwd = std::env::current_dir().unwrap_or_default();
-            let key = format!("untold\n{session}\n{}", cwd.display());
-            once::first_time(&dir, &key) || {
-                once::forget(&dir, &key);
-                false
-            }
-        }
-    };
+    let stop = !once::forget(&dir, &untold(session))
+        && match tree {
+            Some(tree) => once::first_time(&dir, &format!("unchecked\n{session}\n{tree}")),
+            None => once::first_time(&dir, &untold(session)),
+        };
     if !stop {
         eprintln!("yhooky commit-check: 確認できないまま通した({why})");
         return ExitCode::SUCCESS;
@@ -258,7 +271,11 @@ pub fn run() -> ExitCode {
     };
     let (others, unknown) = match found {
         Ok(Found::Skip) => return ExitCode::SUCCESS,
-        Ok(Found::Checked { others, unknown }) => (others, unknown),
+        Ok(Found::Checked { others, unknown }) => {
+            // Checked after all: a later failure stops again.
+            once::forget(&once_dir(), &untold(&session));
+            (others, unknown)
+        }
         Err(why) => {
             crate::log(&format!("commit-check: {why}"));
             let tree = tree.recv_timeout(left()).ok();

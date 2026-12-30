@@ -204,6 +204,7 @@ Remove the file, or the two settings, to turn it off.
 What it misses:
 
 - Changes without a record: by hand, by a Bash call in the background or longer than a minute, to files a command does not name (also a folder removed as a whole, or a name put together from parts), or through other tools. A file changed and committed by one Bash call is not yet recorded at the commit, so it may be named as unknown
+- Another session's content that the committing command itself moves or copies (`mv theirs own && git commit ...`), and a submodule's commit that another session moved (no file of the superproject changed)
 - A file another session committed in part: the commit is later than the record, so the lines left over are not noticed
 - A change that was undone keeps its record, so a later commit of that file may be stopped once
 - `git commit --no-verify`, `rebase`, `cherry-pick` and `revert` do not run the check

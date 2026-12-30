@@ -26,10 +26,10 @@ pub fn first_time(dir: &PathBuf, key: &str) -> bool {
     !mark.exists() && fs::create_dir_all(dir).is_ok() && fs::write(&mark, "").is_ok()
 }
 
-/// Forgets that `key` was seen in `dir`.
-pub fn forget(dir: &Path, key: &str) {
+/// Forgets that `key` was seen in `dir`; whether it was.
+pub fn forget(dir: &Path, key: &str) -> bool {
     let hash = sha1_smol::Sha1::from(key.as_bytes()).digest().to_string();
-    let _ = fs::remove_file(dir.join(&hash[..16]));
+    fs::remove_file(dir.join(&hash[..16])).is_ok()
 }
 
 /// What `deny-once` gives for `message`: a stop the first time (`first`),

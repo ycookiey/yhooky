@@ -38,6 +38,8 @@ struct Done {
     ok: bool,
     /// What the command wrote, both streams.
     said: String,
+    /// Standard output alone: the shell may warn on the other stream.
+    out: String,
 }
 
 impl World {
@@ -146,11 +148,12 @@ impl World {
             stdout,
             stderr,
         } = bash.output().unwrap();
-        let mut said = String::from_utf8_lossy(&stderr).into_owned();
-        said.push_str(&String::from_utf8_lossy(&stdout));
+        let out = String::from_utf8_lossy(&stdout).into_owned();
+        let said = format!("{}{out}", String::from_utf8_lossy(&stderr));
         Done {
             ok: status.success(),
             said,
+            out,
         }
     }
 
@@ -158,12 +161,12 @@ impl World {
     fn plain(&self, command: &str) -> String {
         let done = self.run_in(&self.repo, command, &[]);
         assert!(done.ok, "{command}: {}", done.said);
-        done.said
+        done.out
     }
 
     fn head(&self) -> String {
         self.run_in(&self.repo, "git rev-parse -q --verify HEAD", &[])
-            .said
+            .out
     }
 
     /// The files the last commit changed.
@@ -298,6 +301,8 @@ fn another_sessions_change_is_stopped_however_the_commit_is_written() {
         "git commit -q -m x -- 'theirs*'",
         "cp .git/index .git/i2; GIT_INDEX_FILE=.git/i2 git commit -q -a -m x",
         "GIT_DIR=.git git commit -q -a -m x",
+        "GIT_ICASE_PATHSPECS=1 git commit -q -a -m x",
+        "git --icase-pathspecs commit -q -m x -- THEIRS",
     ] {
         let world = shared();
         stops_once(&world, &world.session("me"), command, "theirs/a.md");
