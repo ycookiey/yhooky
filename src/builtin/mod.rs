@@ -9,7 +9,6 @@ use crate::output::Finding;
 
 pub mod askuser;
 pub mod avoid_words;
-pub mod commit_pathspec;
 pub mod cut_trunc;
 pub mod git_add_own;
 pub mod head_trunc;
@@ -39,7 +38,7 @@ pub mod wago;
 type Check = fn(&Input) -> Vec<Finding>;
 
 /// Every built-in check, by the name a rule file uses.
-pub const ALL: [(&str, Check); 24] = [
+pub const ALL: [(&str, Check); 23] = [
     ("rm-junction-guard", rm_junction::run),
     ("askuser-label-guard", askuser::run),
     ("sendfile-to-ysidepaney", sendfile::run),
@@ -62,7 +61,6 @@ pub const ALL: [(&str, Check); 24] = [
     ("public-repo-writing-reminder", public_writing::run),
     ("pending-marker-reminder", pending_marker::run),
     ("python-empty-heredoc-guard", python_empty_heredoc::run),
-    ("commit-pathspec-guard", commit_pathspec::run),
     ("other-repo-rules", other_repo_rules::run),
 ];
 
@@ -70,7 +68,7 @@ pub const ALL: [(&str, Check); 24] = [
 /// version may still list one: it is not a problem (the check is left out,
 /// and `yhooky check` only notes it), so a rule file need not change in the
 /// same step as the binary.
-pub const RETIRED: [&str; 1] = ["backslash-shrink-guard"];
+pub const RETIRED: [&str; 2] = ["backslash-shrink-guard", "commit-pathspec-guard"];
 
 pub fn find(name: &str) -> Option<Check> {
     ALL.iter()

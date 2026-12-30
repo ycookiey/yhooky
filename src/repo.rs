@@ -83,16 +83,13 @@ fn unquoted_word(word: &str) -> String {
 #[derive(Clone)]
 struct Place {
     dir: String,
-    /// Whether `dir` may not be the folder reached (see [`lost_after`]).
-    lost: bool,
-    aside: Vec<(String, bool)>,
+    aside: Vec<String>,
 }
 
 impl Place {
     fn new(dir: &str) -> Self {
         Self {
             dir: dir.to_string(),
-            lost: false,
             aside: Vec::new(),
         }
     }
@@ -109,28 +106,22 @@ impl Place {
         let to = c.get(2).map(|to| to.as_str());
         match (c[1].to_lowercase().as_str(), to) {
             ("popd", None) => {
-                if let Some((dir, lost)) = self.aside.pop() {
+                if let Some(dir) = self.aside.pop() {
                     self.dir = dir;
-                    self.lost = lost;
                 }
             }
             ("pushd", None) => {
-                if let Some((dir, lost)) = self.aside.last_mut() {
+                if let Some(dir) = self.aside.last_mut() {
                     std::mem::swap(dir, &mut self.dir);
-                    std::mem::swap(lost, &mut self.lost);
                 }
             }
-            // A move that is not followed: where it leads is unknown.
-            ("popd", Some(_)) | (_, None | Some("-")) => self.lost = true,
-            ("pushd", Some(to)) if to.starts_with('+') => self.lost = true,
+            ("popd", Some(_)) | (_, None | Some("-")) => {}
+            ("pushd", Some(to)) if to.starts_with('+') => {}
             (name, Some(to)) => {
-                let to = unquoted_word(to);
-                let moved = change_dir(&self.dir, &to);
+                let moved = change_dir(&self.dir, &unquoted_word(to));
                 let left = std::mem::replace(&mut self.dir, moved);
-                let lost = self.lost;
-                self.lost = lost_after(lost, &to);
                 if name == "pushd" && self.aside.len() < DEEPEST {
-                    self.aside.push((left, lost));
+                    self.aside.push(left);
                 }
             }
         }
@@ -144,23 +135,6 @@ impl Place {
             None => self.dir.clone(),
         }
     }
-
-    /// Whether the folder [`Place::dir_of`] gives for `head` may not be the
-    /// one it runs in.
-    fn lost_for(&self, head: &str) -> bool {
-        match GIT_C_ARG.captures(head) {
-            Some(c) => lost_after(self.lost, &unquoted_word(&c[1])),
-            None => self.lost,
-        }
-    }
-}
-
-/// Whether the folder is unknown after going to `to`, from one that is
-/// unknown when `lost`: where [`change_dir`] cannot tell (a variable, a
-/// substitution, a path too long) makes it so, an absolute path ends it.
-fn lost_after(lost: bool, to: &str) -> bool {
-    let absolute = to.starts_with(['/', '\\', '~']) || to.as_bytes().get(1) == Some(&b':');
-    to.contains(['$', '`']) || to.contains("{}") || to.len() > LONGEST_DIR || (lost && !absolute)
 }
 
 /// No folder's path is longer than this.
@@ -267,9 +241,6 @@ pub fn parts_with_dirs_in(command: &str, cwd: &str, dialect: Dialect) -> Vec<(St
 pub(crate) struct Part {
     pub(crate) dir: String,
     pub(crate) run: Run,
-    /// Whether `dir` may not be the folder it runs in: that one is named by
-    /// a variable or a substitution, or reached by a move not followed.
-    pub(crate) lost: bool,
 }
 
 /// [`parts_with_dirs_in`], each command whole.
@@ -291,7 +262,6 @@ pub(crate) fn runs_with_dirs(command: &str, cwd: &str, dialect: Dialect) -> Vec<
         if !CD_HEAD.is_match(&run.text) {
             parts.push(Part {
                 dir: place.dir_of(&run.text),
-                lost: place.lost_for(&run.text),
                 run: run.clone(),
             });
             continue;

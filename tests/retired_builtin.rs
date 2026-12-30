@@ -1,5 +1,5 @@
 //! A rule file that still lists a built-in check that was removed
-//! (`backslash-shrink-guard`) neither stops the hook nor fails `yhooky check`.
+//! (`backslash-shrink-guard`, `commit-pathspec-guard`) neither stops the hook nor fails `yhooky check`.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use serde_json::{Value, json};
 
 const RULES: &str = r#"
-builtins = ["backslash-shrink-guard", "rm-junction-guard"]
+builtins = ["backslash-shrink-guard", "commit-pathspec-guard", "rm-junction-guard"]
 
 [[rule]]
 id = "no-danger"
@@ -75,6 +75,10 @@ fn check_notes_it_and_succeeds() {
     assert!(out.status.success(), "{text}");
     assert!(
         text.contains("note: built-in check backslash-shrink-guard no longer exists"),
+        "{text}"
+    );
+    assert!(
+        text.contains("note: built-in check commit-pathspec-guard no longer exists"),
         "{text}"
     );
     assert!(!text.contains("problem:"), "{text}");
