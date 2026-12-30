@@ -27,11 +27,17 @@
 //! read (a name put together from parts, a module the script imports), is
 //! not looked at.
 //!
+//! The same look serves the record of who changed what (src/changed.rs),
+//! which takes in more: every named file, also one git does not track, one
+//! with others' changes, one the command removes, and one it may make (a
+//! path that names nothing before the call).
+//!
 //! Known weakness, accepted: a file the command names and does not change,
 //! which another session changes while the call runs, gets this session's
 //! mark. A script names more files than a command line, so more are exposed
 //! to it, for as long as the call takes (at most a minute).
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -46,13 +52,19 @@ use super::script_files;
 use super::stage_own_edit::{
     CHANGED, Home, as_last_edited, content_hash, mark_key, own_mark, session,
 };
+use crate::changed::{self, Keys, Watched};
 use crate::input::Input;
-use crate::repo::runs_with_dirs;
+use crate::repo::{resolve, runs_with_dirs};
 use crate::shell::{self, Dialect};
+use crate::text::windows_path;
 use crate::vars;
 
 /// How many files a call is looked at for.
 const MAX_FILES: usize = 20;
+/// How many files, there or not, are watched for the record of who changed
+/// what (src/changed.rs): more than get a mark, as watching one starts no
+/// git.
+const MAX_WATCHED: usize = 80;
 /// A call that took longer than this many seconds is not trusted with a mark.
 const LONG_SECS: u64 = 60;
 
@@ -80,7 +92,10 @@ struct Seen {
 struct Before {
     /// When the call was about to start, in seconds.
     at: u64,
+    /// The same, to the moment.
+    since: SystemTime,
     files: Vec<Seen>,
+    watched: Vec<Watched>,
 }
 
 fn now() -> u64 {
@@ -148,7 +163,7 @@ const READ_ONLY: &[&str] = &[
 ];
 
 /// `git` subcommands that change no file in the working tree.
-pub(super) const GIT_READ_ONLY: &[&str] = &[
+const GIT_READ_ONLY: &[&str] = &[
     "diff",
     "log",
     "status",
@@ -221,6 +236,48 @@ fn operand(word: &str) -> &str {
     }
 }
 
+/// `word` as a path, when it names nothing now and its folder is there: a
+/// redirect or a command may make a file of it.
+fn may_be_made(dir: &str, word: &str) -> Option<PathBuf> {
+    if word.is_empty()
+        || word.len() > 260
+        || word.starts_with('-')
+        || word.contains(['*', '?', '<', '>', '|', '"', '$', '\n'])
+    {
+        return None;
+    }
+    let full = windows_path(&resolve(dir, word).replace('\\', "/"));
+    // A look on another machine can use up the hook's time.
+    if full.starts_with("//") {
+        return None;
+    }
+    let full = PathBuf::from(full);
+    (!full.exists() && full.parent()?.is_dir()).then_some(full)
+}
+
+/// The files `cp` or `mv` (also `git mv`) puts into a folder it is given.
+fn copied_into(dir: &str, words: &[String]) -> Vec<PathBuf> {
+    let skip = match words {
+        [git, mv, ..] if git == "git" && mv == "mv" => 2,
+        [name, ..] if name == "cp" || name == "mv" => 1,
+        _ => return Vec::new(),
+    };
+    let paths: Vec<&String> = words[skip..]
+        .iter()
+        .filter(|word| !word.starts_with(['-', '<', '>']) && !word.starts_with("2>"))
+        .collect();
+    let Some((to, from)) = paths.split_last() else {
+        return Vec::new();
+    };
+    let to = PathBuf::from(windows_path(&resolve(dir, to).replace('\\', "/")));
+    if to.to_string_lossy().starts_with("//") || !to.is_dir() {
+        return Vec::new();
+    }
+    from.iter()
+        .filter_map(|from| Some(to.join(Path::new(from.as_str()).file_name()?)))
+        .collect()
+}
+
 /// Removes what was kept for a call more than a day ago: a call whose end
 /// no hook saw (the session was closed, or the settings send only a
 /// success to the hook) leaves it.
@@ -257,33 +314,59 @@ pub(super) fn before(input: &Input) {
     forget_old(record.parent());
     let command = vars::expand(&command);
     let parts = runs_with_dirs(&command, &input.cwd(), Dialect::Bash);
+    let since = SystemTime::now();
     let mut files: Vec<PathBuf> = Vec::new();
+    // Named and not there: the command may make them.
+    let mut absent: Vec<PathBuf> = Vec::new();
     let mut writes = false;
-    'parts: for part in &parts {
+    for part in &parts {
         if reads_only(&part.run.text) {
             continue;
         }
         writes = true;
-        for word in words(&part.run.text) {
-            let Some(file) = named_file(&part.dir, operand(&word)) else {
-                continue;
-            };
-            if !files.contains(&file) {
-                files.push(file);
+        let words = words(&part.run.text);
+        for word in &words {
+            let word = operand(word);
+            if let Some(file) = named_file(&part.dir, word) {
+                if files.len() < MAX_WATCHED && !files.contains(&file) {
+                    files.push(file);
+                }
+            } else if let Some(path) = may_be_made(&part.dir, word)
+                && absent.len() < MAX_WATCHED
+                && !absent.contains(&path)
+            {
+                absent.push(path);
             }
-            if files.len() >= MAX_FILES {
-                break 'parts;
+        }
+        for path in copied_into(&part.dir, &words) {
+            if absent.len() < MAX_WATCHED && !absent.contains(&path) {
+                absent.push(path);
             }
         }
     }
-    if writes && files.len() < MAX_FILES {
-        for file in script_files::named(&parts) {
-            if !files.contains(&file) {
-                files.push(file);
+    let mut marked: Vec<PathBuf> = files.iter().take(MAX_FILES).cloned().collect();
+    if writes {
+        let (named, missing) = script_files::named(&parts);
+        if marked.len() < MAX_FILES {
+            for file in &named {
+                if !marked.contains(file) {
+                    marked.push(file.clone());
+                }
             }
         }
+        files.extend(named);
+        absent.extend(missing);
     }
-    if files.is_empty() {
+    let mut keys = Keys::default();
+    let mut listed = HashSet::new();
+    let watched: Vec<Watched> = files
+        .iter()
+        .chain(&absent)
+        .filter(|file| listed.insert((*file).clone()))
+        .filter_map(|file| Watched::new(&mut keys, file))
+        .collect();
+    let files = marked;
+    if files.is_empty() && watched.is_empty() {
         return;
     }
     let mut seen = Vec::new();
@@ -321,12 +404,14 @@ pub(super) fn before(input: &Input) {
             break;
         }
     }
-    if seen.is_empty() {
+    if seen.is_empty() && watched.is_empty() {
         return;
     }
     let before = Before {
         at: now(),
+        since,
         files: seen,
+        watched,
     };
     if let (Some(parent), Ok(text)) = (record.parent(), serde_json::to_string(&before))
         && fs::create_dir_all(parent).is_ok()
@@ -359,6 +444,11 @@ pub(super) fn after(input: &Input) {
     };
     if long {
         return;
+    }
+    if let Some(session) = changed::session_name(&input.text("session_id")) {
+        for watched in &before.watched {
+            watched.record_change(&session, Some(before.since));
+        }
     }
     for seen in before.files {
         let file = Path::new(&seen.file);

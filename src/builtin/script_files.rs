@@ -327,6 +327,25 @@ impl Looks {
             .is_some_and(|names| names.contains(&name.to_lowercase()))
     }
 
+    /// Whether `path` has an extension, its folder is in a repository and
+    /// does not hold it. Asked after [`Looks::file`], so it starts no look
+    /// of its own at the folder.
+    fn absent(&mut self, path: &str) -> bool {
+        let Some((parent, name)) = path.rsplit_once('/') else {
+            return false;
+        };
+        let held = match self.listed.get(parent) {
+            Some(Some(names)) => names.contains(&name.to_lowercase()),
+            _ => return false,
+        };
+        !held
+            && name.trim_start_matches('.').contains('.')
+            && *self
+                .tracked
+                .entry(parent.to_string())
+                .or_insert_with(|| top_of(parent).is_some())
+    }
+
     /// Takes one from the looks left, if any is.
     fn look(&mut self) -> bool {
         let left = self.count < MAX_LOOKS;
@@ -400,9 +419,11 @@ fn folders(
 }
 
 /// The files in a repository that the code the parts run names, at most
-/// [`MAX_FOUND`].
-pub(super) fn named(parts: &[Part]) -> Vec<PathBuf> {
+/// [`MAX_FOUND`], and as many paths it names that are not there now, which
+/// the code may make.
+pub(super) fn named(parts: &[Part]) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut files: Vec<PathBuf> = Vec::new();
+    let mut absent: Vec<PathBuf> = Vec::new();
     let mut looks = Looks::default();
     for (text, dir) in texts(parts) {
         let found = candidates(&text);
@@ -412,7 +433,7 @@ pub(super) fn named(parts: &[Part]) -> Vec<PathBuf> {
         let folders = folders(&dir, top.as_deref(), &found, &text, &mut looks);
         for name in &found {
             if files.len() >= MAX_FOUND || looks.count >= MAX_LOOKS {
-                return files;
+                return (files, absent);
             }
             let name = name.replace("\\\\", "/").replace('\\', "/");
             // `D + '/a.md'` and `f'{D}/a.md'` leave `/a.md`.
@@ -427,11 +448,16 @@ pub(super) fn named(parts: &[Part]) -> Vec<PathBuf> {
                     && !files.contains(&file)
                 {
                     files.push(file);
+                } else if absent.len() < MAX_FOUND && looks.absent(&path) {
+                    let path = PathBuf::from(path);
+                    if !absent.contains(&path) {
+                        absent.push(path);
+                    }
                 }
             }
         }
     }
-    files
+    (files, absent)
 }
 
 #[cfg(test)]

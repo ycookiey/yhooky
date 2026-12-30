@@ -1,0 +1,4 @@
+# Tests that call the checks in their own process write what they record
+# here, not where the hooks of the machine keep it.
+[env]
+YHOOKY_CHANGED_STATE_DIR = { value = "target/test-state/changed", relative = true }

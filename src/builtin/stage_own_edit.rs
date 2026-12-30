@@ -37,12 +37,18 @@
 //! first edit was stopped for changes already in it, or went through on a
 //! `begin` copy, is written that way from the start: the edits go through,
 //! but the changes in the file before them may be another session's.
+//!
+//! Apart from the marks, this check records which session changed which
+//! file, for `yhooky commit-check` (src/changed.rs): after an Edit, Write,
+//! MultiEdit or Bash call that changed a file's content, whatever the file
+//! held before and whether git tracks it or not.
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::shell_edits;
+use crate::changed;
 use crate::docs;
 use crate::input::Input;
 use crate::output::{Finding, Kind};
@@ -338,6 +344,78 @@ fn edited_file(input: &Input) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
+/// Where what an Edit, Write or MultiEdit found before it is kept, by the
+/// call's id; None without an id or a session.
+fn edit_record(input: &Input) -> Option<PathBuf> {
+    let id = changed::session_name(&input.text("tool_use_id"))?;
+    let session = changed::session_name(&input.text("session_id"))?;
+    Some(changed::root().join(".before").join(session).join(id))
+}
+
+/// The path an Edit, Write or MultiEdit names, whether there is a file or
+/// not.
+fn named_path(input: &Input) -> Option<PathBuf> {
+    let path = input.text("tool_input.file_path");
+    (!path.is_empty()).then(|| PathBuf::from(windows_path(&path.replace('\\', "/"))))
+}
+
+/// Before an Edit, Write or MultiEdit: what the file was, for the record of
+/// the change (src/changed.rs).
+fn watch_edit(input: &Input) {
+    let (Some(record), Some(path)) = (edit_record(input), named_path(input)) else {
+        return;
+    };
+    let Some(watched) = changed::Watched::new(&mut changed::Keys::default(), &path) else {
+        return;
+    };
+    let before = EditBefore {
+        at: std::time::SystemTime::now(),
+        watched,
+    };
+    if let (Some(parent), Ok(text)) = (record.parent(), serde_json::to_string(&before))
+        && fs::create_dir_all(parent).is_ok()
+    {
+        let _ = fs::write(&record, text);
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct EditBefore {
+    at: std::time::SystemTime,
+    watched: changed::Watched,
+}
+
+/// After an Edit, Write or MultiEdit: records that the session changed the
+/// file, unless it holds what it held before. Without what was kept before
+/// (no hook ran then), the call that succeeded counts as a change.
+fn record_change(input: &Input) {
+    let (Some(session), Some(path)) = (
+        changed::session_name(&input.text("session_id")),
+        named_path(input),
+    ) else {
+        return;
+    };
+    let kept = edit_record(input).and_then(|record| {
+        let text = fs::read_to_string(&record).ok()?;
+        let _ = fs::remove_file(&record);
+        serde_json::from_str::<EditBefore>(&text).ok()
+    });
+    match kept {
+        Some(before) => before.watched.record_change(&session, Some(before.at)),
+        None => {
+            if let Some(key) = changed::Keys::default().of(&path) {
+                let file = path.to_string_lossy().into_owned();
+                let watched = changed::Watched {
+                    file,
+                    key,
+                    content: None,
+                };
+                watched.record_change(&session, None);
+            }
+        }
+    }
+}
+
 /// After an edit of a file with an own mark, records in the mark the hash
 /// of the file as the edit left it.
 fn record_edit(input: &Input) {
@@ -374,6 +452,7 @@ pub fn run(input: &Input) -> Vec<Finding> {
     let tool = input.tool();
     match input.event().as_str() {
         "PostToolUse" if matches!(tool.as_str(), "Edit" | "Write" | "MultiEdit") => {
+            record_change(input);
             record_edit(input);
             return Vec::new();
         }
@@ -385,7 +464,11 @@ pub fn run(input: &Input) -> Vec<Finding> {
             shell_edits::after(input);
             return Vec::new();
         }
-        "PreToolUse" if tool == "Edit" || tool == "Write" => {}
+        "PreToolUse" if tool == "Edit" || tool == "Write" => watch_edit(input),
+        "PreToolUse" if tool == "MultiEdit" => {
+            watch_edit(input);
+            return Vec::new();
+        }
         _ => return Vec::new(),
     }
     let Some(path) = edited_file(input) else {
