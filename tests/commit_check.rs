@@ -656,6 +656,17 @@ fn a_failed_call_is_recorded() {
     them.hook("PreToolUse", "Bash", &input);
     them.run("echo foreign >> r.md; false");
     them.hook("PostToolUseFailure", "Bash", &input);
+    // Recorded, and no longer held as running: either alone would stop.
+    let kept: Vec<String> = std::fs::read_dir(world.dir.path().join("changed"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().join("them").is_file())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(kept.len(), 1, "a record of r.md: {kept:?}");
+    let held = world.dir.path().join("changed/.running/them");
+    // The folder goes too once it is empty.
+    assert_eq!(std::fs::read_dir(held).map_or(0, Iterator::count), 0);
     stops_once(
         &world,
         &world.session("me"),
