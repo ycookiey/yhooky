@@ -12,11 +12,12 @@
 //! record of a change (src/changed.rs) stands until the file in the working
 //! tree is the same as in HEAD, however many commits take a part of it. A
 //! file of the commit is stopped when another session has such a record of
-//! it, or has a running call that found it holding something else than it
+//! it (one that tells what HEAD holds is at its end), or has a running call that found it holding something else than it
 //! holds now. The same session committing the same change to the stopped
 //! files again (the same content, on the same content in HEAD) goes through. A file no session has a record of, or
 //! that changed after this session's record, is named and let through: by
-//! hand, or a change the records miss.
+//! hand, or a change the records miss. A file this session's running call
+//! changed is its own.
 //!
 //! The check does nothing without `CLAUDE_CODE_SESSION_ID` (a commit of the
 //! user's own) and with `YHOOKY_OWN_LINES_ONLY=1` (set by what commits a
@@ -208,18 +209,16 @@ fn check(session: &str) -> Result<Found, String> {
         }
     }
     let root = changed::root();
-    let mut own_calls = HashSet::new();
+    let mut own_calls: HashMap<String, Vec<String>> = HashMap::new();
     let mut their_calls: HashMap<String, Vec<String>> = HashMap::new();
     for (by, watched) in changed::running(&root) {
         for watched in watched {
-            if by == session {
-                own_calls.insert(watched.key);
+            let calls = if by == session {
+                &mut own_calls
             } else {
-                their_calls
-                    .entry(watched.key)
-                    .or_default()
-                    .push(watched.content);
-            }
+                &mut their_calls
+            };
+            calls.entry(watched.key).or_default().push(watched.content);
         }
     }
     let mut found = Found::default();
@@ -229,13 +228,18 @@ fn check(session: &str) -> Result<Found, String> {
     {
         let key = changed::key(&top, &name);
         let file = top.join(&name);
-        let (own, theirs) = changed::records(&root, &key, session);
-        let writing = their_calls
-            .get(&key)
-            .is_some_and(|before| before.iter().any(|was| !changed::still(&file, was)));
-        if theirs || writing {
+        let (own, theirs) = changed::records(&root, &key, session, &was);
+        // Whether a running call of `calls` changed the file.
+        let changed_by = |calls: &HashMap<String, Vec<String>>| {
+            calls
+                .get(&key)
+                .is_some_and(|before| before.iter().any(|was| !changed::still(&file, was)))
+        };
+        if theirs || changed_by(&their_calls) {
             found.others.push((name, format!("{was} {blob}")));
-        } else if own_calls.contains(&key) {
+        // A call that only names the file (`git commit -- <path>`) says
+        // nothing of who changed it.
+        } else if changed_by(&own_calls) {
         } else if let Some(left) = own {
             if !changed::still(&file, &left) {
                 found.since.push(name);

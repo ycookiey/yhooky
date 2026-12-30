@@ -209,7 +209,7 @@ Set it up in this order:
 
 Remove the files, or the settings, to turn it off (before going back to an older yhooky).
 
-A change stays on record until the file in the working tree is the same as in HEAD, or its session puts back what was there before. A commit of only a part of a file leaves it on record.
+A change stays on record until the file in the working tree is the same as in HEAD, or HEAD holds the file as the change left it, or its session puts back what was there before. A commit of only a part of a file leaves it on record.
 
 - A commit is stopped when it takes a file that another session has such a record of, or that a command still running in another session has changed. The same session committing the same change to those files again goes through, and names them
 - A file no session has a record of, or that changed after the committing session's record, is named, and the commit goes through

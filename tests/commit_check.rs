@@ -507,6 +507,76 @@ fn a_change_without_a_record_after_a_commit_is_named() {
 }
 
 #[test]
+fn a_commit_that_names_the_file_names_a_change_it_did_not_make() {
+    for command in [
+        "git commit -q -m y -- r.md",
+        "git add r.md && git commit -q -m y",
+    ] {
+        let world = committed_by_me();
+        world.put("r.md", "one\nmine\nby hand\n");
+        let done = world.session("me").bash(command);
+        assert!(
+            done.ok && done.said.contains(UNKNOWN) && done.said.contains("r.md"),
+            "{command}: {}",
+            done.said
+        );
+    }
+    // What the committing call itself changed or made is its session's.
+    let world = World::new(&FILES);
+    world.put(
+        "../fix.py",
+        "open('r.md', 'a', newline='').write('two\\n')\n",
+    );
+    for command in [
+        "python ../fix.py && git commit -q -m x -- r.md",
+        "cat > new.md <<'E' && git add new.md && git commit -q -m n\nn\nE",
+    ] {
+        let before = world.head();
+        let done = world.session("me").bash(command);
+        assert!(
+            done.ok && !done.said.contains("yhooky"),
+            "{command}: {}",
+            done.said
+        );
+        assert_ne!(world.head(), before, "{command}");
+    }
+}
+
+/// The post-commit hook may be missing or run out of time: what HEAD holds
+/// is committed all the same.
+#[test]
+fn a_record_that_head_holds_stops_nothing() {
+    for autocrlf in ["false", "true"] {
+        let world = World::new(&FILES);
+        std::fs::remove_file(world.repo.join(".git/hooks/post-commit")).unwrap();
+        world.plain(&format!("git config core.autocrlf {autocrlf}"));
+        let end = if autocrlf == "true" { "\r\n" } else { "\n" };
+        let them = world.session("them");
+        them.edit("r.md", &format!("one{end}theirs{end}"));
+        them.tool("Write", "new.md", &format!("new{end}"));
+        assert!(them.bash("rm clean/c.md").ok);
+        let done = them.run("git add -A && git commit -q -m theirs");
+        assert!(done.ok, "{}", done.said);
+        let me = world.session("me");
+        for more in ["mine", "more"] {
+            me.edit("r.md", &format!("one{end}theirs{end}{more}{end}"));
+            me.edit("new.md", &format!("new{end}{more}{end}"));
+            me.tool("Write", "clean/c.md", &format!("{more}{end}"));
+            passes(&world, &me, "git add -A && git commit -q -m mine");
+        }
+    }
+    // Only its own lines committed: the others' record is not what HEAD
+    // holds, and stops as before.
+    let world = both_in_one_file();
+    std::fs::remove_file(world.repo.join(".git/hooks/post-commit")).unwrap();
+    let done = world
+        .session("me")
+        .run("git apply --cached ../p && YHOOKY_OWN_LINES_ONLY=1 git commit -q -m own");
+    assert!(done.ok, "{}", done.said);
+    still_stopped(&world, "third");
+}
+
+#[test]
 fn what_a_running_call_of_another_session_wrote_is_stopped() {
     let world = committed_by_me();
     let them = world.session("them");
@@ -705,19 +775,11 @@ fn without_the_post_commit_hook_a_file_does_not_stop_for_ever() {
     let world = World::new(&FILES);
     std::fs::remove_file(world.repo.join(".git/hooks/post-commit")).unwrap();
     world.session("them").edit("r.md", "one\ntheirs\n");
-    stops_once(
-        &world,
-        &world.session("me"),
-        "git commit -q -a -m x",
-        "r.md",
-    );
-    world.session("me").edit("r.md", "one\ntheirs\nmine\n");
-    stops_once(
-        &world,
-        &world.session("me"),
-        "git commit -q -a -m y",
-        "r.md",
-    );
+    let me = world.session("me");
+    stops_once(&world, &me, "git commit -q -a -m x", "r.md");
+    // HEAD holds their change now: their record is at its end.
+    me.edit("r.md", "one\ntheirs\nmine\n");
+    passes(&world, &me, "git commit -q -a -m y");
 }
 
 #[test]
@@ -1120,9 +1182,10 @@ fn a_check_out_of_time_leaves_nothing_locked_and_after_a_commit_never_waits() {
         ];
         world.put("r.md", &format!("{command}\n"));
         let done = world.run_in(&world.repo, command, &env);
-        assert!(mark.exists(), "{}", done.said);
         assert!(!done.ok, "{}", done.said);
-        std::thread::sleep(Duration::from_secs(7));
+        // The check is gone; the git it left runs on to its end.
+        std::thread::sleep(Duration::from_secs(9));
+        assert!(mark.exists(), "{}", done.said);
         assert_eq!(
             locks(&world.repo.join(".git")),
             Vec::<PathBuf>::new(),

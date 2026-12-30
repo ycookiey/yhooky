@@ -7,11 +7,13 @@
 //! temporary folder:
 //!
 //! - `<key of the repository's top and the path from it>/<session>`: a
-//!   record. Two lines: what the file held as the session's last change left
-//!   it, and what it held before the session first changed it. It stands
+//!   record. Four lines: what the file held as the session's last change left
+//!   it, what it held before the session first changed it, and the ids git
+//!   would give what it holds, as it is and with `\n` for `\r\n`. It stands
 //!   until the file in the working tree is the same as in HEAD (`yhooky
-//!   commit-check settle`, run after a commit), or the session puts back what
-//!   was there before;
+//!   commit-check settle`, run after a commit), HEAD holds what the record
+//!   tells (seen by the check), or the session puts back what was there
+//!   before;
 //! - `<key>/.settled`: what the file held when its records were last ended
 //!   that way, so that a call that committed its own change records nothing
 //!   when it ends;
@@ -187,6 +189,40 @@ pub(crate) fn still(path: &Path, was: &str) -> bool {
     now_as(path, Some(was)) == was
 }
 
+/// The id of a git blob holding `bytes`, in a repository that names its
+/// objects by SHA-1.
+pub(crate) fn blob_id(bytes: &[u8]) -> String {
+    let mut sha = sha1_smol::Sha1::from(format!("blob {}\0", bytes.len()).as_bytes());
+    sha.update(bytes);
+    sha.digest().to_string()
+}
+
+/// The ids git may give what the file at `path` holds: as it is, and with
+/// the line ends it is stored with under `core.autocrlf`. None for a file
+/// that is not there or too large to read.
+fn blobs(path: &Path) -> Option<[String; 2]> {
+    let found = fs::symlink_metadata(path).ok()?;
+    if found.is_symlink() {
+        let id = blob_id(fs::read_link(path).ok()?.to_string_lossy().as_bytes());
+        return Some([id.clone(), id]);
+    }
+    if !found.is_file() || found.len() > MAX_HASHED {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let raw = blob_id(&bytes);
+    if !bytes.windows(2).any(|pair| pair == b"\r\n") {
+        return Some([raw.clone(), raw]);
+    }
+    let mut lf = Vec::with_capacity(bytes.len());
+    for (at, byte) in bytes.iter().enumerate() {
+        if *byte != b'\r' || bytes.get(at + 1) != Some(&b'\n') {
+            lf.push(*byte);
+        }
+    }
+    Some([raw, blob_id(&lf)])
+}
+
 /// A file as it was before a call.
 #[derive(Serialize, Deserialize, Debug)]
 pub(crate) struct Watched {
@@ -282,7 +318,8 @@ pub(crate) fn record_changes(session: &str, watched: &[Watched]) {
     for watched in watched {
         let now = now_as(Path::new(&watched.file), Some(&watched.content));
         if now != watched.content {
-            record(&watched.key, session, Some(&watched.content), &now);
+            let file = Path::new(&watched.file);
+            record(&watched.key, session, file, Some(&watched.content), &now);
         }
     }
 }
@@ -291,13 +328,13 @@ pub(crate) fn record_changes(session: &str, watched: &[Watched]) {
 /// was not seen.
 pub(crate) fn record_unseen(session: &str, path: &Path) {
     if let Some(key) = Keys::default().of(path) {
-        record(&key, session, None, &now_as(path, None));
+        record(&key, session, path, None, &now_as(path, None));
     }
 }
 
-/// Writes that `session` changed the file of `key`, which held `before` and
-/// now holds `after`.
-fn record(key: &str, session: &str, before: Option<&str>, after: &str) {
+/// Writes that `session` changed the file of `key` at `file`, which held
+/// `before` and now holds `after`.
+fn record(key: &str, session: &str, file: &Path, before: Option<&str>, after: &str) {
     let root = root();
     let folder = root.join(key);
     let own = folder.join(session);
@@ -316,27 +353,44 @@ fn record(key: &str, session: &str, before: Option<&str>, after: &str) {
         let _ = fs::remove_file(own);
         return;
     }
-    if fs::create_dir_all(&folder).is_err()
-        || fs::write(&own, format!("{after}\n{base}\n")).is_err()
-    {
+    let [raw, lf] = blobs(file).unwrap_or_default();
+    let text = format!("{after}\n{base}\n{raw}\n{lf}\n");
+    if fs::create_dir_all(&folder).is_err() || fs::write(&own, text).is_err() {
         return;
     }
     let _ = fs::remove_file(folder.join(".settled"));
     prune(&root);
 }
 
-/// Whether `session` has a record of the file of `key`, and what it says the
-/// file held; and whether another session has one.
-pub(crate) fn records(root: &Path, key: &str, session: &str) -> (Option<String>, bool) {
+/// Whether the record `text` tells what HEAD holds, `head` being the id of
+/// the file there, all zeros when it is not there.
+fn committed(text: &str, head: &str) -> bool {
+    let mut lines = text.lines();
+    let content = lines.next().unwrap_or_default();
+    if head.bytes().all(|b| b == b'0') {
+        return content == GONE;
+    }
+    lines.skip(1).any(|id| id == head)
+}
+
+/// What `session`'s record of the file of `key` says the file held, and
+/// whether another session has a record that stands. A record of another
+/// session that tells what HEAD holds (`head`, as in [`committed`]) is at its
+/// end, and is removed: the post-commit hook may be missing or cut off.
+pub(crate) fn records(root: &Path, key: &str, session: &str, head: &str) -> (Option<String>, bool) {
     let mut own = None;
     let mut others = false;
     for entry in entries(&root.join(key)) {
         let name = entry.file_name();
+        if name == ".settled" {
+            continue;
+        }
+        let text = fs::read_to_string(entry.path()).unwrap_or_default();
         if name.to_string_lossy() == session {
-            own = fs::read_to_string(entry.path())
-                .ok()
-                .and_then(|text| text.lines().next().map(str::to_string));
-        } else if name != ".settled" {
+            own = text.lines().next().map(str::to_string);
+        } else if committed(&text, head) {
+            let _ = fs::remove_file(entry.path());
+        } else {
             others = true;
         }
     }
@@ -527,6 +581,18 @@ mod tests {
         let watched = Watched::of(&mut Keys::default(), &link, &mut MAX_READ.clone());
         assert_eq!(watched.len(), 1, "the link itself is in no repository");
         assert!(watched[0].file.ends_with("a.md"));
+    }
+
+    #[test]
+    fn names_a_content_as_git_does() {
+        // `git hash-object` of an empty file, and of "a\n".
+        assert_eq!(blob_id(b""), "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391");
+        assert_eq!(blob_id(b"a\n"), "78981922613b2afb6025042ff6bd878ac1994e85");
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("a");
+        fs::write(&file, "a\r\n").unwrap();
+        let [raw, lf] = blobs(&file).unwrap();
+        assert_eq!((raw, lf), (blob_id(b"a\r\n"), blob_id(b"a\n")));
     }
 
     #[test]
