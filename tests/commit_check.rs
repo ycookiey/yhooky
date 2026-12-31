@@ -664,6 +664,36 @@ fn a_sessions_own_work_stays_quiet() {
     passes(&world, &me, "git add new.md && git commit -q -m six");
 }
 
+/// More files than are looked at one after another.
+#[test]
+fn many_files_are_each_checked_and_ended() {
+    let names: Vec<String> = (0..20).map(|n| format!("f{n:02}.md")).collect();
+    let files: Vec<&str> = names.iter().map(String::as_str).collect();
+    let world = World::new(&files);
+    let (me, them) = (world.session("me"), world.session("them"));
+    for file in &files {
+        them.edit(file, "two\n");
+    }
+    // One file is left in the working tree as it was not committed.
+    let done = them.run("git add -A && git commit -q -m x && echo three >> f19.md");
+    assert!(done.ok, "{}", done.said);
+    for file in &files[..19] {
+        me.edit(file, "mine\n");
+    }
+    passes(
+        &world,
+        &me,
+        "git commit -q -m y -- f0* f10.md f11.md f12.md f13.md f14.md f15.md f16.md f17.md f18.md",
+    );
+    let before = world.head();
+    them.edit("f19.md", "theirs\n");
+    me.edit("f00.md", "more\n");
+    let done = me.run("git commit -q -a -m z");
+    assert!(!done.ok && done.said.contains("f19.md"), "{}", done.said);
+    assert!(!done.said.contains("f00.md"), "{}", done.said);
+    assert_eq!(world.head(), before);
+}
+
 #[test]
 fn what_was_committed_whole_is_nobodys_change_any_more() {
     for committer in ["them", ""] {
