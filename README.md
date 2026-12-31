@@ -180,14 +180,15 @@ Sessions that work in one working tree can commit each other's lines (`git commi
 
 Set it up in this order:
 
-1. Install a yhooky that has `commit-check`. An older one on `PATH` does not know the command and **fails every commit** once the hook is set (`unknown command commit-check`)
+1. Install a yhooky that has `commit-check`
 2. Turn on `stage-own-edit-reminder`, which records who changed what, and register `yhooky hook` for PreToolUse, PostToolUse and PostToolUseFailure as under "Setup"
 3. Add the two hooks. To one repository, as `.git/hooks/pre-commit`:
 
    ```sh
    #!/bin/sh
    command -v yhooky >/dev/null || exit 0
-   exec yhooky commit-check
+   yhooky commit-check
+   [ $? -ne 79 ]
    ```
 
    and `.git/hooks/post-commit`:
@@ -201,17 +202,19 @@ Set it up in this order:
    Or, with git 2.54 or later, to every repository at once, beside the hooks each one has:
 
    ```sh
-   git config --global hook.yhooky-check.command 'command -v yhooky >/dev/null || exit 0; yhooky commit-check'
+   git config --global hook.yhooky-check.command 'command -v yhooky >/dev/null || exit 0; yhooky commit-check; [ $? -ne 79 ]'
    git config --global hook.yhooky-check.event pre-commit
    git config --global hook.yhooky-settle.command 'command -v yhooky >/dev/null || exit 0; yhooky commit-check settle'
    git config --global hook.yhooky-settle.event post-commit
    ```
 
-Remove the files, or the settings, to turn it off (before going back to an older yhooky).
+The pre-commit hook fails a commit only when `yhooky commit-check` exits with 79, which it does to stop one. A yhooky that is not on `PATH`, cannot be started, does not know the command (an older one) or crashes exits otherwise, so the commit goes through unchecked, with whatever it wrote to standard error left in sight.
+
+Remove the files, or the settings, to turn it off.
 
 A change stays on record until the file in the working tree is the same as in HEAD, or HEAD holds the file as the change left it, or its session puts back what was there before. A commit of only a part of a file leaves it on record.
 
-- A commit is stopped when it takes a file that another session has such a record of, or that a command still running in another session has changed. The same session committing the same change to those files again goes through, and names them
+- A commit is stopped when it takes a file that another session has such a record of, or that a command still running in another session has changed. The same session committing the same change to those files again goes through, and names them. It is stopped once even when the other session has since thrown its change away (`git restore .`, `git reset --hard`, `git stash` and the like), since the record stands until a commit
 - A file no session has a record of, or that changed after the committing session's record, is named, and the commit goes through. So is a file that already held something HEAD does not when the committing session changed it (a change without a record underneath)
 - The check does nothing outside Claude Code (no `CLAUDE_CODE_SESSION_ID`) and with `YHOOKY_OWN_LINES_ONLY=1` (set it where only a session's own lines are committed). While a merge or a cherry-pick is being committed, it looks only at the files that differ from the other side too
 - When git fails or the check takes more than 4 seconds (`YHOOKY_COMMIT_CHECK_LIMIT_MS`), the commit is stopped once, saying that it was not checked. The post-commit hook takes 2 seconds at the most (`YHOOKY_SETTLE_LIMIT_MS`) and never fails; on a busy machine it may not get to every file, which then stays on record
@@ -222,9 +225,13 @@ What is recorded: the files an Edit, Write, MultiEdit or NotebookEdit changes, a
 What it misses (such a change is named, not stopped):
 
 - Changes by hand, by the PowerShell tool or other tools, by a Bash call in the background or longer than a minute, and to files a command does not name (a glob, `git apply`, `git stash pop`, `rm -r <folder>`, a name put together from parts, a script the same command writes other than by a heredoc)
-- Content of another session that the committing command itself moves or copies (`mv theirs own && git commit ...`): it is this session's change, and is not named
+- Content of another session that a command of the committing session moves or copies, the committing command itself or an earlier one (`mv theirs own`, then a commit): it is this session's change, and is not named
+- What the index holds apart from the working tree: the check reads who changed a file by what the working tree holds, so lines another session staged and then took out of the working tree are committed, named or not as the working tree's content says
+- A change that lands while a call of the committing session is still held as running: a call refused by another hook or by the user ends unseen, and is held for up to 15 minutes
 - A submodule's commit that another session moved (no file of the superproject changed)
 - `git commit --no-verify`, `rebase`, `cherry-pick` and `revert` do not run the check
+
+`git rebase` and `git cherry-pick` run the post-commit hook for each commit they make, so both take longer by that much per commit.
 
 It may stop a commit where nothing is wrong: a command running in another session that only names a file which the committing session changes meanwhile; also for 15 minutes after such a command was interrupted, since its end is not seen.
 

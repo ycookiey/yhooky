@@ -26,6 +26,9 @@
 //! committed, only the files that differ from the other side too are looked
 //! at. Ending the records needs no session.
 //!
+//! A stop exits with [`STOP`], which the hooks as the README gives them turn
+//! into the failure of the commit.
+//!
 //! When git fails or the check takes more than [`LIMIT`]
 //! (`YHOOKY_COMMIT_CHECK_LIMIT_MS` sets another, in milliseconds), the
 //! commit is stopped once, saying that it was not checked. Ending the records
@@ -41,6 +44,10 @@ use std::time::{Duration, Instant};
 
 use crate::{changed, docs, once, text::windows_path};
 
+/// The exit status that says "do not commit". The hooks fail the commit on
+/// this one alone, so that a yhooky that cannot start or does not know the
+/// command (statuses 1, 101, 126, 127 and others) fails no commit.
+const STOP: u8 = 79;
 const LIMIT: Duration = Duration::from_secs(4);
 const SETTLE_LIMIT: Duration = Duration::from_secs(2);
 /// How many files a message names.
@@ -362,7 +369,7 @@ fn unchecked(why: &str, session: &str) -> ExitCode {
         "yhooky commit-check: 他の session の変更が入るかを確認できなかったので、commit を一度止めた({why})。\n\
          `git diff --cached` で内容を確認し、同じ commit を再実行すれば通る。"
     );
-    ExitCode::FAILURE
+    ExitCode::from(STOP)
 }
 
 /// Runs the check of one commit.
@@ -448,7 +455,7 @@ pub fn run() -> ExitCode {
          無い file は `git apply --cached` で自分の行だけを index に入れて、path を指定せずに commit する{see})。\n\
          内容を確認したうえで、もう一度実行すれば通る(自分の行だけにして commit の内容が変わった場合は、もう一度だけ止まる)。"
     );
-    ExitCode::FAILURE
+    ExitCode::from(STOP)
 }
 
 /// The files of the last commit against what was before it.

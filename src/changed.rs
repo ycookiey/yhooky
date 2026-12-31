@@ -365,26 +365,33 @@ pub(crate) fn running(root: &Path) -> Vec<(String, Vec<Watched>)> {
 
 /// Records for `session` each of `watched` that no longer holds what it did.
 pub(crate) fn record_changes(session: &str, watched: &[Watched]) {
+    let mut wrote = false;
     for watched in watched {
         let now = now_as(Path::new(&watched.file), Some(&watched.content));
         if now != watched.content {
             let file = Path::new(&watched.file);
-            record(&watched.key, session, file, Some(watched), &now);
+            wrote |= record(&watched.key, session, file, Some(watched), &now);
         }
+    }
+    if wrote {
+        prune(&root());
     }
 }
 
 /// Records for `session` the file at `path`, changed by a call whose start
 /// was not seen.
 pub(crate) fn record_unseen(session: &str, path: &Path) {
-    if let Some(key) = Keys::default().of(path) {
-        record(&key, session, path, None, &now_as(path, None));
+    if let Some(key) = Keys::default().of(path)
+        && record(&key, session, path, None, &now_as(path, None))
+    {
+        prune(&root());
     }
 }
 
 /// Writes that `session` changed the file of `key` at `file`, which held
-/// what `before` tells (None when not seen) and now holds `after`.
-fn record(key: &str, session: &str, file: &Path, before: Option<&Watched>, after: &str) {
+/// what `before` tells (None when not seen) and now holds `after`. Whether a
+/// record was written.
+fn record(key: &str, session: &str, file: &Path, before: Option<&Watched>, after: &str) -> bool {
     let root = root();
     let folder = root.join(key);
     let own = folder.join(session);
@@ -392,31 +399,52 @@ fn record(key: &str, session: &str, file: &Path, before: Option<&Watched>, after
     // Committed before the call that made the change ended.
     if settled.lines().any(|line| line == after) {
         let _ = fs::remove_file(own);
-        return;
+        return false;
     }
     let kept = fs::read_to_string(&own).unwrap_or_default();
     let line = |n: usize| kept.lines().nth(n).unwrap_or_default().to_string();
-    // What was under the changes is that of the first of them.
+    // The call found the file holding what none of the session's changes left
+    // there: something else changed it, unrecorded, and this change is on top
+    // of that.
+    let on_unrecorded = before.is_some_and(|before| {
+        !kept.is_empty()
+            && before.content != line(0)
+            && !kept
+                .lines()
+                .skip(6)
+                .chain(kept.lines().skip(2).take(2))
+                .any(|id| id == before.ids[0])
+    });
+    // What was under the changes is that of the first of them, and then that
+    // of the last one made on top of an unrecorded change.
     let (base, under) = if line(1).is_empty() {
         match before {
             Some(before) => (before.content.clone(), before.ids.clone()),
             None => (UNSEEN.to_string(), Default::default()),
         }
     } else {
-        (line(1), [line(4), line(5)])
+        match before.filter(|_| on_unrecorded) {
+            Some(before) => (line(1), before.ids.clone()),
+            None => (line(1), [line(4), line(5)]),
+        }
     };
     // Put back as it was before the session came.
     if after == base {
         let _ = fs::remove_file(own);
-        return;
+        return false;
     }
     let [raw, lf] = blobs(file).unwrap_or_default();
     let [under_raw, under_lf] = under;
     let mut text = format!("{after}\n{base}\n{raw}\n{lf}\n{under_raw}\n{under_lf}\n");
-    let mut earlier: Vec<&str> = kept.lines().skip(6).collect();
-    for id in kept.lines().skip(2).take(2) {
-        if !id.is_empty() && !earlier.contains(&id) {
-            earlier.push(id);
+    // What the earlier changes left says nothing of an unrecorded change that
+    // came after them.
+    let mut earlier: Vec<&str> = Vec::new();
+    if !on_unrecorded {
+        earlier.extend(kept.lines().skip(6));
+        for id in kept.lines().skip(2).take(2) {
+            if !id.is_empty() && !earlier.contains(&id) {
+                earlier.push(id);
+            }
         }
     }
     for id in &earlier[earlier.len().saturating_sub(EARLIER)..] {
@@ -424,10 +452,10 @@ fn record(key: &str, session: &str, file: &Path, before: Option<&Watched>, after
         text.push('\n');
     }
     if fs::create_dir_all(&folder).is_err() || fs::write(&own, text).is_err() {
-        return;
+        return false;
     }
     let _ = fs::remove_file(folder.join(".settled"));
-    prune(&root);
+    true
 }
 
 /// Whether the record `text` tells what HEAD holds, `head` being the id of

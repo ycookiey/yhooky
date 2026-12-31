@@ -88,11 +88,11 @@ impl World {
         std::fs::create_dir_all(&hooks).unwrap();
         let exe = slashed(Path::new(EXE));
         for (name, args) in [
-            ("pre-commit", "commit-check"),
+            ("pre-commit", "commit-check; [ $? -ne 79 ]"),
             ("post-commit", "commit-check settle"),
         ] {
             let path = hooks.join(name);
-            let text = format!("#!/bin/sh\n{first}\nexec \"{exe}\" {args}\n");
+            let text = format!("#!/bin/sh\n{first}\n\"{exe}\" {args}\n");
             std::fs::write(&path, text).unwrap();
             #[cfg(unix)]
             {
@@ -828,6 +828,189 @@ fn records_of_a_file_git_converts_end_after_the_commit() {
             assert!(left.is_empty(), "{attribute} {place}: {left:?}");
         }
     }
+}
+
+/// `me` changed r.md, `how` then changed it unseen, and `me` changed it again.
+fn changed_between_own_edits(how: &str) -> World {
+    let world = World::new(&FILES);
+    let me = world.session("me");
+    me.edit("r.md", "one\nmine\n");
+    match how {
+        "by hand" => world.put("r.md", "one\nmine\ntheirs\n"),
+        "background" => {
+            let input = json!({ "command": "echo theirs >> r.md", "run_in_background": true });
+            let them = world.session("them");
+            them.hook("PreToolUse", "Bash", &input);
+            them.run("echo theirs >> r.md");
+            them.hook("PostToolUse", "Bash", &input);
+        }
+        _ => {
+            world
+                .session("them")
+                .bash_taking("echo theirs >> r.md", 61_000);
+        }
+    }
+    me.edit("r.md", "one\nmine\ntheirs\nmore\n");
+    world
+}
+
+#[test]
+fn a_change_nobody_recorded_between_the_sessions_own_is_named() {
+    for how in ["by hand", "background", "long"] {
+        for command in ["git commit -q -a -m x", "git commit -q -m x -- r.md"] {
+            let world = changed_between_own_edits(how);
+            names_what_was_under(&world, world.session("me").run(command));
+        }
+    }
+    // By Bash calls, committed in a later one.
+    let world = World::new(&FILES);
+    let me = world.session("me");
+    assert!(me.bash("echo mine >> r.md").ok);
+    world.put("r.md", "one\nmine\ntheirs\n");
+    assert!(me.bash("echo more >> r.md").ok);
+    names_what_was_under(&world, me.run("git commit -q -a -m x"));
+}
+
+/// The record of a committed change is left when the post-commit hook did not
+/// run or was cut off: what comes on top of it is told the same way.
+#[test]
+fn a_record_left_by_a_commit_does_not_hide_a_later_change() {
+    for commit in [
+        "YHOOKY_SETTLE_LIMIT_MS=0 git commit -q -a -m x",
+        "git -c core.hooksPath=/nowhere commit -q -a -m x",
+    ] {
+        let world = World::new(&FILES);
+        let me = world.session("me");
+        me.edit("r.md", "one\nmine\n");
+        let done = me.run(commit);
+        assert!(done.ok, "{}", done.said);
+        world.put("r.md", "one\nmine\ntheirs\n");
+        me.edit("r.md", "one\nmine\ntheirs\nmore\n");
+        names_what_was_under(&world, me.run("git commit -q -a -m y"));
+        // Committed, and worked on again: nothing more to tell.
+        me.edit("r.md", "one\nmine\ntheirs\nmore\nstill\n");
+        passes(&world, &me, "git commit -q -a -m z");
+    }
+}
+
+/// The shell scripts and the settings the README gives for the two hooks.
+fn readme() -> (Vec<String>, Vec<String>) {
+    let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md"))
+        .unwrap()
+        .replace("\r\n", "\n");
+    let scripts = text
+        .split("   ```sh\n")
+        .filter_map(|block| block.split_once("   ```"))
+        .map(|(block, _)| block)
+        .filter(|block| block.starts_with("   #!/bin/sh"))
+        .map(|block| {
+            block
+                .lines()
+                .map(|line| format!("{}\n", line.trim_start()))
+                .collect()
+        })
+        .collect();
+    let settings = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("git config --global hook."))
+        .map(str::to_string)
+        .collect();
+    (scripts, settings)
+}
+
+/// A yhooky that does not do the check: it says so and exits with
+/// `FAKE_EXIT`.
+fn broken_yhooky(folder: &Path) {
+    let source = folder.join("yhooky.rs");
+    std::fs::write(
+        &source,
+        r#"fn main() {
+    eprintln!("this yhooky cannot check");
+    std::process::exit(std::env::var("FAKE_EXIT").unwrap().parse().unwrap());
+}
+"#,
+    )
+    .unwrap();
+    let made = Command::new("rustc")
+        .arg("-o")
+        .arg(folder.join(format!("yhooky{}", std::env::consts::EXE_SUFFIX)))
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(made.success());
+}
+
+/// With the hooks as the README gives them: a yhooky that is not there or
+/// cannot check fails no commit, anybody's; a stop fails one.
+fn only_a_stop_fails_a_commit(world: &World) {
+    let fake = world.dir.path().join("broken");
+    std::fs::create_dir_all(&fake).unwrap();
+    broken_yhooky(&fake);
+    let through = |folder: &Path| format!("PATH=\"$(cd '{}' && pwd):$PATH\"", slashed(folder));
+    // Nothing but what git brings: no yhooky at all.
+    let none = "PATH=/mingw64/bin:/ucrt64/bin:/usr/bin:/bin".to_string();
+    let mut tried = vec![(none, "0", None)];
+    // As a shim without its target, an older version, a panic, and a file
+    // that cannot be run.
+    for status in ["1", "2", "101", "126", "127"] {
+        tried.push((through(&fake), status, Some("cannot check")));
+    }
+    for (n, (path, status, said)) in tried.iter().enumerate() {
+        for session in ["me", ""] {
+            world.put("own/a.md", &format!("{n} {session}\n"));
+            let before = world.head();
+            let done = world.session(session).run(&format!(
+                "export FAKE_EXIT={status}; {path} git commit -q -m x -- own/a.md"
+            ));
+            assert!(done.ok, "{path} {status}: {}", done.said);
+            assert_ne!(world.head(), before, "{path} {status}");
+            if let Some(said) = said {
+                assert!(done.said.contains(said), "{}", done.said);
+            }
+        }
+    }
+    let real = through(Path::new(EXE).parent().unwrap());
+    world.session("them").edit("theirs/a.md", "foreign\n");
+    stops_once(
+        world,
+        &world.session("me"),
+        &format!("{real} git commit -q -a -m y"),
+        "theirs/a.md",
+    );
+}
+
+#[test]
+fn the_readme_hook_files_fail_a_commit_only_for_a_stop() {
+    let (scripts, _) = readme();
+    assert_eq!(scripts.len(), 2);
+    let world = World::new(&FILES);
+    for (name, script) in ["pre-commit", "post-commit"].iter().zip(scripts) {
+        std::fs::write(world.repo.join(".git/hooks").join(name), script).unwrap();
+    }
+    only_a_stop_fails_a_commit(&world);
+}
+
+#[test]
+fn the_readme_settings_fail_a_commit_only_for_a_stop() {
+    let (_, settings) = readme();
+    assert_eq!(settings.len(), 4);
+    let world = World::new(&FILES);
+    let version = world.plain("git --version");
+    let mut numbers = version
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|n| n.parse::<u32>().ok());
+    // Hooks in the settings came with git 2.54.
+    if (numbers.next(), numbers.next()) < (Some(2), Some(54)) {
+        return;
+    }
+    for name in ["pre-commit", "post-commit"] {
+        std::fs::remove_file(world.repo.join(".git/hooks").join(name)).unwrap();
+    }
+    for setting in settings {
+        world.plain(&setting);
+    }
+    only_a_stop_fails_a_commit(&world);
 }
 
 #[test]
