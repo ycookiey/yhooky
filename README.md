@@ -212,7 +212,7 @@ Remove the files, or the settings, to turn it off (before going back to an older
 A change stays on record until the file in the working tree is the same as in HEAD, or HEAD holds the file as the change left it, or its session puts back what was there before. A commit of only a part of a file leaves it on record.
 
 - A commit is stopped when it takes a file that another session has such a record of, or that a command still running in another session has changed. The same session committing the same change to those files again goes through, and names them
-- A file no session has a record of, or that changed after the committing session's record, is named, and the commit goes through. A file the committing command itself changes, or that its session changed again afterwards, counts as its session's and is not named, whatever it held before
+- A file no session has a record of, or that changed after the committing session's record, is named, and the commit goes through. So is a file that already held something HEAD does not when the committing session changed it (a change without a record underneath)
 - The check does nothing outside Claude Code (no `CLAUDE_CODE_SESSION_ID`) and with `YHOOKY_OWN_LINES_ONLY=1` (set it where only a session's own lines are committed). While a merge or a cherry-pick is being committed, it looks only at the files that differ from the other side too
 - When git fails or the check takes more than 4 seconds (`YHOOKY_COMMIT_CHECK_LIMIT_MS`), the commit is stopped once, saying that it was not checked. The post-commit hook takes 2 seconds at the most (`YHOOKY_SETTLE_LIMIT_MS`) and never fails; on a busy machine it may not get to every file, which then stays on record
 - Records are kept under `$YHOOKY_CHANGED_STATE_DIR`, else `claude-yhooky-changed` in the system temporary folder, for 14 days; what was let through once, under `$YHOOKY_COMMIT_CHECK_STATE_DIR`, else `claude-yhooky-commit-check` there. Without the post-commit hook, a record ends only when a check finds HEAD holding it (by its bytes, or with `\n` for `\r\n`), or after the 14 days
@@ -223,7 +223,6 @@ What it misses (such a change is named, not stopped):
 
 - Changes by hand, by the PowerShell tool or other tools, by a Bash call in the background or longer than a minute, and to files a command does not name (a glob, `git apply`, `git stash pop`, `rm -r <folder>`, a name put together from parts, a script the same command writes other than by a heredoc)
 - Content of another session that the committing command itself moves or copies (`mv theirs own && git commit ...`): it is this session's change, and is not named
-- A change without a record that the committing session then changes on top of (an edit, or `fix && git commit`): the record holds both, so the file is not named
 - A submodule's commit that another session moved (no file of the superproject changed)
 - `git commit --no-verify`, `rebase`, `cherry-pick` and `revert` do not run the check
 

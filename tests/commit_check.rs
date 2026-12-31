@@ -694,6 +694,142 @@ fn many_files_are_each_checked_and_ended() {
     assert_eq!(world.head(), before);
 }
 
+const UNDER: &str = "変える前から";
+
+/// `me` committed r.md, and someone then changed it by hand.
+fn changed_by_hand_under(autocrlf: bool) -> (World, &'static str) {
+    let world = World::new(&FILES);
+    let end = if autocrlf { "\r\n" } else { "\n" };
+    if autocrlf {
+        world.plain("git config core.autocrlf true");
+    }
+    let me = world.session("me");
+    me.edit("r.md", &format!("one{end}mine{end}"));
+    let done = me.run("git commit -q -a -m x");
+    assert!(done.ok, "{}", done.said);
+    world.put("r.md", &format!("one{end}mine{end}by hand{end}"));
+    (world, end)
+}
+
+/// The commit goes through and names r.md for what was under this session's
+/// change.
+fn names_what_was_under(world: &World, done: Done) {
+    assert!(
+        done.ok && done.said.contains(UNDER) && done.said.contains("r.md"),
+        "{}",
+        done.said
+    );
+    assert!(world.committed().iter().any(|f| f == "r.md"));
+}
+
+#[test]
+fn an_edit_on_top_of_a_change_by_hand_names_the_file() {
+    for autocrlf in [false, true] {
+        let (world, end) = changed_by_hand_under(autocrlf);
+        let me = world.session("me");
+        me.edit("r.md", &format!("one{end}mine{end}by hand{end}more{end}"));
+        names_what_was_under(&world, me.run("git commit -q -a -m y"));
+    }
+}
+
+#[test]
+fn a_command_that_changes_and_commits_on_top_of_a_change_by_hand_names_the_file() {
+    for autocrlf in [false, true] {
+        let (world, _) = changed_by_hand_under(autocrlf);
+        let done = world
+            .session("me")
+            .bash("echo more >> r.md && git commit -q -a -m y");
+        names_what_was_under(&world, done);
+    }
+}
+
+#[test]
+fn work_on_what_head_holds_stays_quiet() {
+    for autocrlf in [false, true] {
+        let world = World::new(&FILES);
+        let end = if autocrlf { "\r\n" } else { "\n" };
+        if autocrlf {
+            world.plain("git config core.autocrlf true");
+        }
+        let me = world.session("me");
+        // Edited twice.
+        me.edit("r.md", &format!("one{end}two{end}"));
+        me.edit("r.md", &format!("one{end}two{end}three{end}"));
+        passes(&world, &me, "git commit -q -a -m x");
+        // A part committed, then the rest, twice over.
+        me.edit("r.md", &long("", "").replace('\n', end));
+        passes(&world, &me, "git commit -q -a -m long");
+        for (own, rest) in [("a", "b"), ("c", "d")] {
+            let lines = long("", "").replace('\n', end);
+            let part = format!("{own}{end}{lines}");
+            me.edit("r.md", &part);
+            assert!(me.run("git add r.md").ok);
+            me.edit("r.md", &format!("{part}{rest}{end}"));
+            passes(&world, &me, "git commit -q -m part");
+            passes(&world, &me, "git commit -q -a -m rest");
+            me.edit("r.md", &lines);
+            passes(&world, &me, "git commit -q -a -m back");
+        }
+        // A new file, made and then changed.
+        me.tool("Write", "new.md", &format!("n{end}"));
+        me.edit("new.md", &format!("n{end}m{end}"));
+        passes(&world, &me, "git add new.md && git commit -q -m new");
+        // Another session's work, committed whole, then worked on.
+        let them = world.session("them");
+        them.edit("own/a.md", &format!("one{end}theirs{end}"));
+        passes(&world, &them, "git commit -q -a -m theirs");
+        me.edit("own/a.md", &format!("one{end}theirs{end}mine{end}"));
+        passes(&world, &me, "git commit -q -a -m mine");
+    }
+}
+
+/// What git stores is not the bytes of the working tree: git is asked, and
+/// the records end all the same.
+#[test]
+fn records_of_a_file_git_converts_end_after_the_commit() {
+    for (attribute, config) in [
+        ("*.md filter=up", "git config filter.up.clean 'tr a-z A-Z'"),
+        ("*.md ident", "true"),
+        ("*.md working-tree-encoding=UTF-16LE-BOM", "true"),
+        ("*.md text", "git config core.autocrlf true"),
+    ] {
+        for place in [".gitattributes", ".git/info/attributes"] {
+            let world = World::new(&FILES);
+            world.put(place, &format!("{attribute}\n"));
+            world.plain(config);
+            let text = match attribute {
+                "*.md ident" => "$Id: x $\n".to_string(),
+                "*.md text" => "two\r\n".to_string(),
+                _ if attribute.contains("encoding") => "\u{feff}".to_string(),
+                _ => "two\n".to_string(),
+            };
+            // In UTF-16 with its mark, as the file is in the working tree.
+            let bytes: Vec<u8> = if attribute.contains("encoding") {
+                format!("{text}two\n")
+                    .encode_utf16()
+                    .flat_map(u16::to_le_bytes)
+                    .collect()
+            } else {
+                text.clone().into_bytes()
+            };
+            let them = world.session("them");
+            let input = json!({ "file_path": world.repo.join("r.md").to_string_lossy() });
+            them.hook("PreToolUse", "Write", &input);
+            std::fs::write(world.repo.join("r.md"), &bytes).unwrap();
+            them.hook("PostToolUse", "Write", &input);
+            let done = them.run("git add r.md && git commit -q -m theirs");
+            assert!(done.ok, "{attribute} {place}: {}", done.said);
+            let left: Vec<PathBuf> = std::fs::read_dir(world.dir.path().join("changed"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path().join("them"))
+                .filter(|path| path.is_file())
+                .collect();
+            assert!(left.is_empty(), "{attribute} {place}: {left:?}");
+        }
+    }
+}
+
 #[test]
 fn what_was_committed_whole_is_nobodys_change_any_more() {
     for committer in ["them", ""] {

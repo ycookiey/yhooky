@@ -16,8 +16,9 @@
 //! holds now. The same session committing the same change to the stopped
 //! files again (the same content, on the same content in HEAD) goes through. A file no session has a record of, or
 //! that changed after this session's record, is named and let through: by
-//! hand, or a change the records miss. A file this session's running call
-//! changed is its own.
+//! hand, or a change the records miss. So is a file that already held
+//! something HEAD does not when this session first changed it. Otherwise a
+//! file this session's running call changed is its own.
 //!
 //! The check does nothing without `CLAUDE_CODE_SESSION_ID` (a commit of the
 //! user's own) and with `YHOOKY_OWN_LINES_ONLY=1` (set by what commits a
@@ -33,7 +34,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -221,6 +222,8 @@ struct Found {
     unknown: Vec<String>,
     /// Files changed after this session's last record of them.
     since: Vec<String>,
+    /// Files this session changed on top of something HEAD does not hold.
+    under: Vec<String>,
 }
 
 fn check(session: &str) -> Result<Found, String> {
@@ -243,8 +246,10 @@ fn check(session: &str) -> Result<Found, String> {
         }
     }
     let root = changed::root();
-    let mut own_calls: HashMap<String, Vec<String>> = HashMap::new();
-    let mut their_calls: HashMap<String, Vec<String>> = HashMap::new();
+    // What each running call found: the content, and its ids.
+    type Calls = HashMap<String, Vec<(String, [String; 2])>>;
+    let mut own_calls = Calls::new();
+    let mut their_calls = Calls::new();
     for (by, watched) in changed::running(&root) {
         for watched in watched {
             let calls = if by == session {
@@ -252,13 +257,15 @@ fn check(session: &str) -> Result<Found, String> {
             } else {
                 &mut their_calls
             };
-            calls.entry(watched.key).or_default().push(watched.content);
+            let found = (watched.content, watched.ids);
+            calls.entry(watched.key).or_default().push(found);
         }
     }
     enum Said {
         Nothing,
         Others(String, String),
         Since(String),
+        Under(String),
         Unknown(String),
     }
     let said = side_by_side(staged, |entry: Entry| {
@@ -268,20 +275,37 @@ fn check(session: &str) -> Result<Found, String> {
         let key = changed::key(&top, &name);
         let file = top.join(&name);
         let (own, theirs) = changed::records(&root, &key, session, &was);
-        // Whether a running call of `calls` changed the file.
-        let changed_by = |calls: &HashMap<String, Vec<String>>| {
-            calls
-                .get(&key)
-                .is_some_and(|before| before.iter().any(|was| !changed::still(&file, was)))
+        // What the running calls of `calls` that changed the file found.
+        let changed_by = |calls: &Calls| -> Vec<(String, [String; 2])> {
+            let found = calls.get(&key).into_iter().flatten();
+            found
+                .filter(|(content, _)| !changed::still(&file, content))
+                .cloned()
+                .collect()
         };
-        if theirs || changed_by(&their_calls) {
-            Said::Others(name, format!("{was} {blob}"))
+        if theirs || !changed_by(&their_calls).is_empty() {
+            return Said::Others(name, format!("{was} {blob}"));
+        }
+        // Something HEAD does not hold was there before this session changed
+        // the file.
+        if own.as_ref().is_some_and(|own| own.on_uncommitted(&was)) {
+            return Said::Under(name);
+        }
         // A call that only names the file (`git commit -- <path>`) says
         // nothing of who changed it.
-        } else if changed_by(&own_calls) {
-            Said::Nothing
-        } else if let Some(left) = own {
-            if changed::still(&file, &left) {
+        let by_own = changed_by(&own_calls);
+        let last = own.map(|own| own.last);
+        if !by_own.is_empty() {
+            let under = by_own.iter().any(|(content, ids)| {
+                changed::not_in_head(ids, &was) && last.as_ref() != Some(content)
+            });
+            if under {
+                Said::Under(name)
+            } else {
+                Said::Nothing
+            }
+        } else if let Some(last) = last {
+            if changed::still(&file, &last) {
                 Said::Nothing
             } else {
                 Said::Since(name)
@@ -296,6 +320,7 @@ fn check(session: &str) -> Result<Found, String> {
             Said::Nothing => {}
             Said::Others(name, change) => found.others.push((name, change)),
             Said::Since(name) => found.since.push(name),
+            Said::Under(name) => found.under.push(name),
             Said::Unknown(name) => found.unknown.push(name),
         }
     }
@@ -386,6 +411,12 @@ pub fn run() -> ExitCode {
             listed(found.since.iter())
         );
     }
+    if !found.under.is_empty() {
+        say!(
+            "yhooky commit-check: この session が変える前から HEAD に無い内容があった file が commit に含まれる(記録に残らない変更の上に変えた)。\n{}",
+            listed(found.under.iter())
+        );
+    }
     if found.others.is_empty() {
         return ExitCode::SUCCESS;
     }
@@ -428,20 +459,59 @@ fn last_commit() -> Result<Vec<u8>, String> {
         .or_else(|_| git(&[&DIFF[..], &["--root", "--no-commit-id", "HEAD"]].concat()))
 }
 
+/// Whether the attributes in the file at `path` may have git store a file
+/// otherwise than its bytes or those with `\n` for `\r\n`. Any mention
+/// counts, whatever files it is for.
+fn converting(path: &Path) -> bool {
+    std::fs::read(path).is_ok_and(|bytes| {
+        let text = String::from_utf8_lossy(&bytes);
+        ["filter", "working-tree-encoding", "ident"]
+            .iter()
+            .any(|word| text.contains(word))
+    })
+}
+
+/// The attribute file the user's settings name, or git's own place for it.
+fn attributes_file() -> Option<PathBuf> {
+    if let Ok(out) = git(&["config", "--path", "--get", "core.attributesFile"]) {
+        let named = String::from_utf8_lossy(&out);
+        return Some(PathBuf::from(windows_path(named.trim_end())));
+    }
+    let settings = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| crate::home().map(|home| home.join(".config")))?;
+    Some(settings.join("git").join("attributes"))
+}
+
 /// Which of the files of the last commit are in the working tree as they are
-/// in HEAD, and have records or a running call: their records end.
+/// in HEAD, and have records or a running call: their records end. Those
+/// that hold more than HEAD keep their records, moved onto what HEAD holds.
 fn settle_committed() -> Result<(), String> {
-    let (place, committed) = std::thread::scope(|scope| {
+    let (place, committed, settings) = std::thread::scope(|scope| {
         let committed = scope.spawn(last_commit);
+        let settings = scope.spawn(attributes_file);
         // A commit of a rebase, or of a merge that put changes aside, is
         // made while those changes are not in the working tree.
-        let place = top_and(&["rebase-merge", "rebase-apply", "MERGE_AUTOSTASH"]);
-        (place, committed.join())
+        let place = top_and(&[
+            "rebase-merge",
+            "rebase-apply",
+            "MERGE_AUTOSTASH",
+            "info/attributes",
+        ]);
+        (place, committed.join(), settings.join())
     });
-    let (top, aside) = place?;
+    let (top, there) = place?;
+    let (attributes, aside): (Vec<PathBuf>, Vec<PathBuf>) = there
+        .into_iter()
+        .partition(|path| path.ends_with("info/attributes"));
     if !aside.is_empty() {
         return Ok(());
     }
+    let everywhere = attributes
+        .into_iter()
+        .chain(settings.unwrap_or_default())
+        .any(|path| converting(&path));
     let committed = committed.map_err(|_| "git diff-tree failed")??;
     let root = changed::root();
     let held: HashSet<String> = changed::running(&root)
@@ -452,8 +522,19 @@ fn settle_committed() -> Result<(), String> {
     let end = |name: &str, key: &str| {
         changed::settle(&root, key, &top.join(name), held.contains(key));
     };
-    // Each file whose bytes are what HEAD holds ends here; those git may
-    // store otherwise (line ends, filters) are left to ask git about.
+    let keep = |entry: &Entry, key: &str| changed::rebase(&root, key, &entry.was, &entry.blob);
+    // Whether git may convert the file `name` on the way in.
+    let converts = |name: &str| {
+        everywhere
+            || top
+                .join(name)
+                .ancestors()
+                .skip(1)
+                .take_while(|folder| folder.starts_with(&top))
+                .any(|folder| converting(&folder.join(".gitattributes")))
+    };
+    // Each file is told here from its bytes; those git may store otherwise
+    // are left to ask git about.
     let asked = side_by_side(entries(&committed), |entry: Entry| {
         let key = changed::key(&top, &entry.name);
         // A submodule has no records.
@@ -469,20 +550,28 @@ fn settle_committed() -> Result<(), String> {
                 let to = std::fs::read_link(&file).ok()?;
                 if changed::blob_id(to.to_string_lossy().as_bytes()) == entry.blob {
                     end(&entry.name, &key);
+                } else {
+                    keep(&entry, &key);
                 }
             }
             Ok(found) if found.is_file() && !gone => {
-                let same = found.len() <= changed::MAX_HASHED
-                    && std::fs::read(&file)
-                        .is_ok_and(|bytes| changed::blob_id(&bytes) == entry.blob);
-                if same {
-                    end(&entry.name, &key);
-                } else if !entry.name.contains('\n') {
-                    // A name with a line end cannot be given to git by lines.
+                // A name with a line end cannot be given to git by lines.
+                let ask = !entry.name.contains('\n')
+                    && (found.len() > changed::MAX_HASHED
+                        || entry.blob.len() != 40
+                        || converts(&entry.name));
+                if ask {
                     return Some((entry, key));
                 }
+                let same = std::fs::read(&file)
+                    .is_ok_and(|bytes| changed::ids_of(&bytes).contains(&entry.blob));
+                if same {
+                    end(&entry.name, &key);
+                } else {
+                    keep(&entry, &key);
+                }
             }
-            _ => {}
+            _ => keep(&entry, &key),
         }
         None
     });
@@ -498,11 +587,20 @@ fn settle_committed() -> Result<(), String> {
     let out = git_fed(&["hash-object", "--stdin-paths"], &names)?;
     let out = String::from_utf8_lossy(&out);
     let mut blobs = out.lines();
-    let same: Vec<(Entry, String)> = files
+    let told: Vec<(Entry, String, bool)> = files
         .into_iter()
-        .filter(|(entry, _)| blobs.next() == Some(entry.blob.as_str()))
+        .map(|(entry, key)| {
+            let same = blobs.next() == Some(entry.blob.as_str());
+            (entry, key, same)
+        })
         .collect();
-    side_by_side(same, |(entry, key)| end(&entry.name, &key));
+    side_by_side(told, |(entry, key, same)| {
+        if same {
+            end(&entry.name, &key);
+        } else {
+            keep(&entry, &key);
+        }
+    });
     Ok(())
 }
 

@@ -7,9 +7,12 @@
 //! temporary folder:
 //!
 //! - `<key of the repository's top and the path from it>/<session>`: a
-//!   record. Four lines: what the file held as the session's last change left
-//!   it, what it held before the session first changed it, and the ids git
-//!   would give what it holds, as it is and with `\n` for `\r\n`. It stands
+//!   record. Its lines: what the file held as the session's last change left
+//!   it, what it held before the session first changed it, the ids git would
+//!   give what it holds, as it is and with `\n` for `\r\n`, the same two ids
+//!   of what was under the changes before the first one, and then the ids of
+//!   what the earlier changes left (HEAD holding one of those says the work
+//!   under the later ones was committed). It stands
 //!   until the file in the working tree is the same as in HEAD (`yhooky
 //!   commit-check settle`, run after a commit), HEAD holds what the record
 //!   tells (seen by the check), or the session puts back what was there
@@ -44,6 +47,8 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// running: its end was not seen (interrupted, or refused at the permission
 /// prompt). Claude Code stops one that runs for longer than ten minutes.
 const RUNNING: Duration = Duration::from_secs(15 * 60);
+/// How many ids of earlier changes a record keeps.
+const EARLIER: usize = 40;
 /// A larger file is told apart by its length and time, not read.
 pub(crate) const MAX_HASHED: u64 = 16 * 1024 * 1024;
 /// How much is read for one call, all files together; past it a file is told
@@ -197,22 +202,12 @@ pub(crate) fn blob_id(bytes: &[u8]) -> String {
     sha.digest().to_string()
 }
 
-/// The ids git may give what the file at `path` holds: as it is, and with
-/// the line ends it is stored with under `core.autocrlf`. None for a file
-/// that is not there or too large to read.
-fn blobs(path: &Path) -> Option<[String; 2]> {
-    let found = fs::symlink_metadata(path).ok()?;
-    if found.is_symlink() {
-        let id = blob_id(fs::read_link(path).ok()?.to_string_lossy().as_bytes());
-        return Some([id.clone(), id]);
-    }
-    if !found.is_file() || found.len() > MAX_HASHED {
-        return None;
-    }
-    let bytes = fs::read(path).ok()?;
-    let raw = blob_id(&bytes);
+/// The ids git may give `bytes`: as they are, and with the line ends they are
+/// stored with under `core.autocrlf`.
+pub(crate) fn ids_of(bytes: &[u8]) -> [String; 2] {
+    let raw = blob_id(bytes);
     if !bytes.windows(2).any(|pair| pair == b"\r\n") {
-        return Some([raw.clone(), raw]);
+        return [raw.clone(), raw];
     }
     let mut lf = Vec::with_capacity(bytes.len());
     for (at, byte) in bytes.iter().enumerate() {
@@ -220,7 +215,56 @@ fn blobs(path: &Path) -> Option<[String; 2]> {
             lf.push(*byte);
         }
     }
-    Some([raw, blob_id(&lf)])
+    [raw, blob_id(&lf)]
+}
+
+/// The ids of what the file at `path` holds; None for a file that is not
+/// there or too large to read.
+fn blobs(path: &Path) -> Option<[String; 2]> {
+    let found = fs::symlink_metadata(path).ok()?;
+    if found.is_symlink() {
+        return Some(ids_of(
+            fs::read_link(path).ok()?.to_string_lossy().as_bytes(),
+        ));
+    }
+    if !found.is_file() || found.len() > MAX_HASHED {
+        return None;
+    }
+    Some(ids_of(&fs::read(path).ok()?))
+}
+
+/// Whether `ids` (empty when not known) show a content other than HEAD's,
+/// `head` being the id of the file there, all zeros when it is not there.
+pub(crate) fn not_in_head(ids: &[String; 2], head: &str) -> bool {
+    // Ids of another kind than the repository's cannot be compared.
+    !ids[0].is_empty() && ids[0].len() == head.len() && !ids.iter().any(|id| id == head)
+}
+
+/// How a file that is not there is told among ids: as git tells it.
+fn no_ids() -> [String; 2] {
+    let zeros = "0".repeat(40);
+    [zeros.clone(), zeros]
+}
+
+/// What [`fingerprint`] tells of the file at `path`, and the ids of what it
+/// holds (empty when not known), from one reading.
+fn look(path: &Path, left: &mut u64) -> (String, [String; 2]) {
+    let gone = || (GONE.to_string(), no_ids());
+    let Ok(found) = fs::symlink_metadata(path) else {
+        return gone();
+    };
+    if found.is_file() && found.len() <= MAX_HASHED && found.len() <= *left {
+        let Ok(bytes) = fs::read(path) else {
+            return gone();
+        };
+        *left -= found.len();
+        return (hash(&bytes), ids_of(&bytes));
+    }
+    match fingerprint(path, left) {
+        Some(content) if found.is_symlink() => (content, blobs(path).unwrap_or_default()),
+        Some(content) => (content, Default::default()),
+        None => gone(),
+    }
 }
 
 /// A file as it was before a call.
@@ -230,6 +274,9 @@ pub(crate) struct Watched {
     pub(crate) key: String,
     /// [`GONE`] when there was no file.
     pub(crate) content: String,
+    /// The ids of what it held (empty when not known).
+    #[serde(default)]
+    pub(crate) ids: [String; 2],
 }
 
 impl Watched {
@@ -244,9 +291,12 @@ impl Watched {
         std::iter::once(file.to_path_buf())
             .chain(linked)
             .filter_map(|file| {
+                let key = keys.of(&file)?;
+                let (content, ids) = look(&file, left);
                 Some(Self {
-                    key: keys.of(&file)?,
-                    content: fingerprint(&file, left).unwrap_or_else(|| GONE.to_string()),
+                    key,
+                    content,
+                    ids,
                     file: file.to_string_lossy().into_owned(),
                 })
             })
@@ -319,7 +369,7 @@ pub(crate) fn record_changes(session: &str, watched: &[Watched]) {
         let now = now_as(Path::new(&watched.file), Some(&watched.content));
         if now != watched.content {
             let file = Path::new(&watched.file);
-            record(&watched.key, session, file, Some(&watched.content), &now);
+            record(&watched.key, session, file, Some(watched), &now);
         }
     }
 }
@@ -333,8 +383,8 @@ pub(crate) fn record_unseen(session: &str, path: &Path) {
 }
 
 /// Writes that `session` changed the file of `key` at `file`, which held
-/// `before` and now holds `after`.
-fn record(key: &str, session: &str, file: &Path, before: Option<&str>, after: &str) {
+/// what `before` tells (None when not seen) and now holds `after`.
+fn record(key: &str, session: &str, file: &Path, before: Option<&Watched>, after: &str) {
     let root = root();
     let folder = root.join(key);
     let own = folder.join(session);
@@ -344,17 +394,35 @@ fn record(key: &str, session: &str, file: &Path, before: Option<&str>, after: &s
         let _ = fs::remove_file(own);
         return;
     }
-    let first = fs::read_to_string(&own)
-        .ok()
-        .and_then(|text| text.lines().nth(1).map(str::to_string));
-    let base = first.as_deref().or(before).unwrap_or(UNSEEN);
+    let kept = fs::read_to_string(&own).unwrap_or_default();
+    let line = |n: usize| kept.lines().nth(n).unwrap_or_default().to_string();
+    // What was under the changes is that of the first of them.
+    let (base, under) = if line(1).is_empty() {
+        match before {
+            Some(before) => (before.content.clone(), before.ids.clone()),
+            None => (UNSEEN.to_string(), Default::default()),
+        }
+    } else {
+        (line(1), [line(4), line(5)])
+    };
     // Put back as it was before the session came.
     if after == base {
         let _ = fs::remove_file(own);
         return;
     }
     let [raw, lf] = blobs(file).unwrap_or_default();
-    let text = format!("{after}\n{base}\n{raw}\n{lf}\n");
+    let [under_raw, under_lf] = under;
+    let mut text = format!("{after}\n{base}\n{raw}\n{lf}\n{under_raw}\n{under_lf}\n");
+    let mut earlier: Vec<&str> = kept.lines().skip(6).collect();
+    for id in kept.lines().skip(2).take(2) {
+        if !id.is_empty() && !earlier.contains(&id) {
+            earlier.push(id);
+        }
+    }
+    for id in &earlier[earlier.len().saturating_sub(EARLIER)..] {
+        text.push_str(id);
+        text.push('\n');
+    }
     if fs::create_dir_all(&folder).is_err() || fs::write(&own, text).is_err() {
         return;
     }
@@ -370,14 +438,32 @@ fn committed(text: &str, head: &str) -> bool {
     if head.bytes().all(|b| b == b'0') {
         return content == GONE;
     }
-    lines.skip(1).any(|id| id == head)
+    lines.skip(1).take(2).any(|id| id == head)
 }
 
-/// What `session`'s record of the file of `key` says the file held, and
-/// whether another session has a record that stands. A record of another
-/// session that tells what HEAD holds (`head`, as in [`committed`]) is at its
-/// end, and is removed: the post-commit hook may be missing or cut off.
-pub(crate) fn records(root: &Path, key: &str, session: &str, head: &str) -> (Option<String>, bool) {
+/// A session's record of its own changes to a file.
+pub(crate) struct Own {
+    /// What the file held as the last change left it.
+    pub(crate) last: String,
+    /// The ids of what was under the changes (empty when not known).
+    pub(crate) under: [String; 2],
+    /// The ids of what its earlier changes left.
+    earlier: Vec<String>,
+}
+
+impl Own {
+    /// Whether something HEAD does not hold was in the file before the
+    /// session changed it, `head` being the id of the file there.
+    pub(crate) fn on_uncommitted(&self, head: &str) -> bool {
+        not_in_head(&self.under, head) && !self.earlier.iter().any(|id| id == head)
+    }
+}
+
+/// `session`'s record of the file of `key`, and whether another session has
+/// a record that stands. A record of another session that tells what HEAD
+/// holds (`head`, as in [`committed`]) is at its end, and is removed: the
+/// post-commit hook may be missing or cut off.
+pub(crate) fn records(root: &Path, key: &str, session: &str, head: &str) -> (Option<Own>, bool) {
     let mut own = None;
     let mut others = false;
     for entry in entries(&root.join(key)) {
@@ -387,7 +473,12 @@ pub(crate) fn records(root: &Path, key: &str, session: &str, head: &str) -> (Opt
         }
         let text = fs::read_to_string(entry.path()).unwrap_or_default();
         if name.to_string_lossy() == session {
-            own = text.lines().next().map(str::to_string);
+            let line = |n: usize| text.lines().nth(n).unwrap_or_default().to_string();
+            own = Some(Own {
+                last: line(0),
+                under: [line(4), line(5)],
+                earlier: text.lines().skip(6).map(str::to_string).collect(),
+            });
         } else if committed(&text, head) {
             let _ = fs::remove_file(entry.path());
         } else {
@@ -395,6 +486,25 @@ pub(crate) fn records(root: &Path, key: &str, session: &str, head: &str) -> (Opt
         }
     }
     (own, others)
+}
+
+/// After a commit that left the file of `key` holding more than HEAD does:
+/// changes made on what HEAD held before the commit (`was`) are now on what
+/// it holds (`head`). A record with something else under it keeps that.
+pub(crate) fn rebase(root: &Path, key: &str, was: &str, head: &str) {
+    for entry in entries(&root.join(key)) {
+        if entry.file_name() == ".settled" {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let mut lines: Vec<&str> = text.lines().collect();
+        if lines.len() >= 6 && (lines[4] == was || lines[5] == was) {
+            (lines[4], lines[5]) = (head, head);
+            let _ = fs::write(entry.path(), format!("{}\n", lines.join("\n")));
+        }
+    }
 }
 
 /// Whether any session has a record of the file of `key`.
