@@ -227,6 +227,7 @@ What it misses (such a change is named, not stopped):
 - Changes by hand, by the PowerShell tool or other tools, by a Bash call in the background or longer than a minute, and to files a command does not name (a glob, `git apply`, `git stash pop`, `rm -r <folder>`, a name put together from parts, a script the same command writes other than by a heredoc)
 - Content of another session that a command of the committing session moves or copies, the committing command itself or an earlier one (`mv theirs own`, then a commit): it is this session's change, and is not named
 - What the index holds apart from the working tree: the check reads who changed a file by what the working tree holds, so lines another session staged and then took out of the working tree are committed, named or not as the working tree's content says
+- A change without a record that lands while a Bash call of the committing session runs, to a file that call names: it is recorded as that session's
 - A change that lands while a call of the committing session is still held as running: a call refused by another hook or by the user ends unseen, and is held for up to 15 minutes
 - A submodule's commit that another session moved (no file of the superproject changed)
 - `git commit --no-verify`, `rebase`, `cherry-pick` and `revert` do not run the check
