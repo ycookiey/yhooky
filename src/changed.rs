@@ -14,9 +14,9 @@
 //!   commit-check settle`, run after a commit), HEAD holds what the record
 //!   tells (seen by the check), or the session puts back what was there
 //!   before;
-//! - `<key>/.settled`: what the file held when its records were last ended
-//!   that way, so that a call that committed its own change records nothing
-//!   when it ends;
+//! - `<key>/.settled`: what the file held when its records were ended that
+//!   way while a call was running that had named it, so that a call that
+//!   committed its own change records nothing when it ends;
 //! - `.running/<session>/<tool_use_id>`: what the files a running Bash call
 //!   may change held before it, from its start to its end. The same for an
 //!   edit tool under `.editing`, which the check does not read: an edit
@@ -45,7 +45,7 @@ const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// prompt). Claude Code stops one that runs for longer than ten minutes.
 const RUNNING: Duration = Duration::from_secs(15 * 60);
 /// A larger file is told apart by its length and time, not read.
-const MAX_HASHED: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_HASHED: u64 = 16 * 1024 * 1024;
 /// How much is read for one call, all files together; past it a file is told
 /// apart as a large one is.
 pub(crate) const MAX_READ: u64 = 32 * 1024 * 1024;
@@ -403,8 +403,17 @@ pub(crate) fn recorded(root: &Path, key: &str) -> bool {
 }
 
 /// Ends the records of the file of `key`, which is at `file` as in HEAD.
-pub(crate) fn settle(root: &Path, key: &str, file: &Path) {
+/// `running`: a call that has not ended named the file, and may yet record
+/// it.
+pub(crate) fn settle(root: &Path, key: &str, file: &Path, running: bool) {
     let folder = root.join(key);
+    if !running {
+        for entry in entries(&folder) {
+            let _ = fs::remove_file(entry.path());
+        }
+        let _ = fs::remove_dir(&folder);
+        return;
+    }
     let mut held = Vec::new();
     match fs::symlink_metadata(file) {
         Err(_) => held.push(GONE.to_string()),

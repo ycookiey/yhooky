@@ -44,6 +44,8 @@ const LIMIT: Duration = Duration::from_secs(4);
 const SETTLE_LIMIT: Duration = Duration::from_secs(2);
 /// How many files a message names.
 const SHOWN: usize = 10;
+/// How many files are looked at side by side.
+const THREADS: usize = 8;
 
 /// `default`, or the milliseconds the variable `var` gives.
 fn limit_of(var: &str, default: Duration) -> Duration {
@@ -98,6 +100,38 @@ fn git_fed(args: &[&str], input: &str) -> Result<Vec<u8>, String> {
 
 fn git(args: &[&str]) -> Result<Vec<u8>, String> {
     git_fed(args, "")
+}
+
+/// `each` of `items`, in their order, several side by side when there are
+/// many: what is done for a file is a few looks at small files, each of which
+/// waits for the disk (and for what scans it).
+fn side_by_side<T: Send, R: Send>(items: Vec<T>, each: impl Fn(T) -> R + Sync) -> Vec<R> {
+    if items.len() < THREADS {
+        return items.into_iter().map(each).collect();
+    }
+    let size = items.len().div_ceil(THREADS);
+    let mut items = items.into_iter();
+    let groups: Vec<Vec<T>> = std::iter::from_fn(|| {
+        let group: Vec<T> = items.by_ref().take(size).collect();
+        (!group.is_empty()).then_some(group)
+    })
+    .collect();
+    let each = &each;
+    std::thread::scope(|scope| {
+        let working: Vec<_> = groups
+            .into_iter()
+            .map(|group| scope.spawn(move || group.into_iter().map(each).collect::<Vec<R>>()))
+            .collect();
+        working
+            .into_iter()
+            // A file must not drop out unseen: a failure goes on up.
+            .flat_map(|thread| {
+                thread
+                    .join()
+                    .unwrap_or_else(|why| std::panic::resume_unwind(why))
+            })
+            .collect()
+    })
 }
 
 fn nul_separated(out: &[u8]) -> impl Iterator<Item = String> {
@@ -221,11 +255,16 @@ fn check(session: &str) -> Result<Found, String> {
             calls.entry(watched.key).or_default().push(watched.content);
         }
     }
-    let mut found = Found::default();
-    for Entry {
-        name, was, blob, ..
-    } in staged
-    {
+    enum Said {
+        Nothing,
+        Others(String, String),
+        Since(String),
+        Unknown(String),
+    }
+    let said = side_by_side(staged, |entry: Entry| {
+        let Entry {
+            name, was, blob, ..
+        } = entry;
         let key = changed::key(&top, &name);
         let file = top.join(&name);
         let (own, theirs) = changed::records(&root, &key, session, &was);
@@ -236,16 +275,28 @@ fn check(session: &str) -> Result<Found, String> {
                 .is_some_and(|before| before.iter().any(|was| !changed::still(&file, was)))
         };
         if theirs || changed_by(&their_calls) {
-            found.others.push((name, format!("{was} {blob}")));
+            Said::Others(name, format!("{was} {blob}"))
         // A call that only names the file (`git commit -- <path>`) says
         // nothing of who changed it.
         } else if changed_by(&own_calls) {
+            Said::Nothing
         } else if let Some(left) = own {
-            if !changed::still(&file, &left) {
-                found.since.push(name);
+            if changed::still(&file, &left) {
+                Said::Nothing
+            } else {
+                Said::Since(name)
             }
         } else {
-            found.unknown.push(name);
+            Said::Unknown(name)
+        }
+    });
+    let mut found = Found::default();
+    for said in said {
+        match said {
+            Said::Nothing => {}
+            Said::Others(name, change) => found.others.push((name, change)),
+            Said::Since(name) => found.since.push(name),
+            Said::Unknown(name) => found.unknown.push(name),
         }
     }
     found.top = top;
@@ -369,76 +420,89 @@ pub fn run() -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// The files of the last commit against what was before it.
+fn last_commit() -> Result<Vec<u8>, String> {
+    const DIFF: [&str; 5] = ["diff-tree", "-r", "--raw", "-z", "--no-abbrev"];
+    git(&[&DIFF[..], &["HEAD^", "HEAD"]].concat())
+        // The first commit has nothing before it.
+        .or_else(|_| git(&[&DIFF[..], &["--root", "--no-commit-id", "HEAD"]].concat()))
+}
+
 /// Which of the files of the last commit are in the working tree as they are
 /// in HEAD, and have records or a running call: their records end.
 fn settle_committed() -> Result<(), String> {
-    // A commit of a rebase, or of a merge that put changes aside, is made
-    // while those changes are not in the working tree.
-    let (top, aside) = top_and(&["rebase-merge", "rebase-apply", "MERGE_AUTOSTASH"])?;
+    let (place, committed) = std::thread::scope(|scope| {
+        let committed = scope.spawn(last_commit);
+        // A commit of a rebase, or of a merge that put changes aside, is
+        // made while those changes are not in the working tree.
+        let place = top_and(&["rebase-merge", "rebase-apply", "MERGE_AUTOSTASH"]);
+        (place, committed.join())
+    });
+    let (top, aside) = place?;
     if !aside.is_empty() {
         return Ok(());
     }
-    const DIFF: [&str; 5] = ["diff-tree", "-r", "--raw", "-z", "--no-abbrev"];
-    let committed = git(&[&DIFF[..], &["HEAD^", "HEAD"]].concat())
-        // The first commit has nothing before it.
-        .or_else(|_| git(&[&DIFF[..], &["--root", "--no-commit-id", "HEAD"]].concat()))?;
+    let committed = committed.map_err(|_| "git diff-tree failed")??;
     let root = changed::root();
     let held: HashSet<String> = changed::running(&root)
         .into_iter()
         .flat_map(|(_, watched)| watched)
         .map(|watched| watched.key)
         .collect();
-    let mut files = Vec::new();
-    for entry in entries(&committed) {
+    let end = |name: &str, key: &str| {
+        changed::settle(&root, key, &top.join(name), held.contains(key));
+    };
+    // Each file whose bytes are what HEAD holds ends here; those git may
+    // store otherwise (line ends, filters) are left to ask git about.
+    let asked = side_by_side(entries(&committed), |entry: Entry| {
         let key = changed::key(&top, &entry.name);
-        // A submodule has no records, and a name with a line end cannot be
-        // given to git by lines.
-        if entry.mode == "160000"
-            || entry.name.contains('\n')
-            || !(held.contains(&key) || changed::recorded(&root, &key))
-        {
-            continue;
+        // A submodule has no records.
+        if entry.mode == "160000" || !(held.contains(&key) || changed::recorded(&root, &key)) {
+            return None;
         }
         let file = top.join(&entry.name);
+        let gone = entry.mode == "000000";
         match std::fs::symlink_metadata(&file) {
             // Gone here and in HEAD.
-            Err(_) if entry.mode == "000000" => changed::settle(&root, &key, &file),
+            Err(_) if gone => end(&entry.name, &key),
             Ok(found) if found.is_symlink() => {
-                let to = std::fs::read_link(&file).map_err(|why| why.to_string())?;
-                let blob = git_fed(&["hash-object", "--stdin"], &to.to_string_lossy())?;
-                if String::from_utf8_lossy(&blob).trim() == entry.blob {
-                    changed::settle(&root, &key, &file);
+                let to = std::fs::read_link(&file).ok()?;
+                if changed::blob_id(to.to_string_lossy().as_bytes()) == entry.blob {
+                    end(&entry.name, &key);
                 }
             }
-            Ok(found) if found.is_file() && entry.mode != "000000" => files.push((entry, key)),
+            Ok(found) if found.is_file() && !gone => {
+                let same = found.len() <= changed::MAX_HASHED
+                    && std::fs::read(&file)
+                        .is_ok_and(|bytes| changed::blob_id(&bytes) == entry.blob);
+                if same {
+                    end(&entry.name, &key);
+                } else if !entry.name.contains('\n') {
+                    // A name with a line end cannot be given to git by lines.
+                    return Some((entry, key));
+                }
+            }
             _ => {}
         }
+        None
+    });
+    let files: Vec<(Entry, String)> = asked.into_iter().flatten().collect();
+    if files.is_empty() {
+        return Ok(());
     }
-    // As git would store each (line ends and filters), then as the bytes
-    // are, for a file stored as it was before those settings.
-    for how in [&[][..], &["--no-filters"][..]] {
-        if files.is_empty() {
-            break;
-        }
-        let names: String = files
-            .iter()
-            // From the top, where the hook runs.
-            .map(|(entry, _)| format!("{}\n", entry.name))
-            .collect();
-        let out = git_fed(
-            &[&["hash-object"][..], how, &["--stdin-paths"]].concat(),
-            &names,
-        )?;
-        let out = String::from_utf8_lossy(&out);
-        let mut blobs = out.lines();
-        files.retain(|(entry, key)| {
-            let same = blobs.next() == Some(entry.blob.as_str());
-            if same {
-                changed::settle(&root, key, &top.join(&entry.name));
-            }
-            !same
-        });
-    }
+    // From the top, where the hook runs.
+    let names: String = files
+        .iter()
+        .map(|(entry, _)| format!("{}\n", entry.name))
+        .collect();
+    let out = git_fed(&["hash-object", "--stdin-paths"], &names)?;
+    let out = String::from_utf8_lossy(&out);
+    let mut blobs = out.lines();
+    let same: Vec<(Entry, String)> = files
+        .into_iter()
+        .filter(|(entry, _)| blobs.next() == Some(entry.blob.as_str()))
+        .collect();
+    side_by_side(same, |(entry, key)| end(&entry.name, &key));
     Ok(())
 }
 
