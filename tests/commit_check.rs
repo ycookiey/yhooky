@@ -893,6 +893,23 @@ fn a_record_left_by_a_commit_does_not_hide_a_later_change() {
     }
 }
 
+/// post-commit ends nothing while a rebase is stopped to change a commit.
+#[test]
+fn a_record_left_by_a_rebase_does_not_hide_a_later_change() {
+    let world = World::new(&FILES);
+    let me = world.session("me");
+    me.edit("r.md", "one\nmine\n");
+    passes(&world, &me, "git commit -q -a -m x");
+    let done = me.bash("GIT_SEQUENCE_EDITOR='sed -i 1s/^pick/edit/' git rebase -q -i HEAD~1");
+    assert!(done.ok, "{}", done.said);
+    me.edit("r.md", "one\nmine\nmore\n");
+    let done = me.bash("git commit -q -a --amend --no-edit && git rebase --continue");
+    assert!(done.ok, "{}", done.said);
+    world.put("r.md", "one\nmine\nmore\ntheirs\n");
+    me.edit("r.md", "one\nmine\nmore\ntheirs\nstill\n");
+    names_what_was_under(&world, me.run("git commit -q -a -m y"));
+}
+
 /// The shell scripts and the settings the README gives for the two hooks.
 fn readme() -> (Vec<String>, Vec<String>) {
     let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("README.md"))
