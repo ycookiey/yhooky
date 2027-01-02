@@ -181,6 +181,12 @@ fn text_lint(files: &[String]) -> ExitCode {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(
+        args.first().map(String::as_str),
+        None | Some("hook" | "commit-check")
+    ) {
+        yhooky::priority::raise_to_normal();
+    }
     match args.first().map(String::as_str) {
         Some("hook") | None => {
             panic::set_hook(Box::new(|info| log(&format!("panic: {info}"))));

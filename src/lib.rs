@@ -26,6 +26,7 @@ pub mod needed;
 pub mod once;
 pub mod output;
 pub mod pattern;
+pub mod priority;
 pub mod public_repo;
 pub mod repo;
 pub mod rules;
